@@ -1,7 +1,7 @@
 //! Wallet destinations for realized gains.
 //!
-//! Rule: 5% of every fully realized gain is recorded as a return to the
-//! funding wallet (to refuel trading). The remaining 95% is recorded as
+//! Rule: 50% of every fully realized gain is recorded as a return to the
+//! funding wallet (to refuel trading). The remaining 50% is recorded as
 //! going to the reward wallet.
 //!
 //! Funding address is supplied at build time for live mode:
@@ -13,17 +13,17 @@ const build_options = @import("build_options");
 
 pub const Split = struct {
     /// Fraction of realized gain returned to the funding wallet.
-    refuel: f64 = 0.05,
+    refuel: f64 = 0.50,
     pub fn reward(self: Split) f64 {
         return 1.0 - self.refuel;
     }
 };
 
 pub const Wallets = struct {
-    /// Funding / start wallet (also receives the 5% refuel).
+    /// Funding / start wallet (also receives the 50% refuel).
     /// Comes from -Dfunding when building for live mode.
     funding: []const u8 = build_options.funding,
-    /// Reward destination (receives 95%).
+    /// Reward destination (receives 50%).
     reward: []const u8 = "DLbr1DaJs8bAU7BJfW92rLheVZHzDmR5KJ",
     split: Split = .{},
 

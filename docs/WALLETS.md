@@ -1,6 +1,6 @@
 # Wallet destinations
 
-Rule: **5% of every fully realized gain** returns to the funding wallet (to refuel trading). The remaining **95%** goes to the reward wallet.
+Rule: **50% of every fully realized gain** returns to the funding wallet (to refuel trading). The remaining **50%** goes to the reward wallet.
 
 ## Reward (fixed)
 
