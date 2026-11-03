@@ -1,0 +1,20 @@
+[Unit]
+Description=Arcis DGB desk (paper tick)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=arcis
+Group=arcis
+WorkingDirectory=/home/arcis/arcis-bot
+Environment=HEARTH=/var/lib/arcis-dgb
+ExecStart=/home/arcis/arcis-bot/zig-out/bin/dgb-routine
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/arcis-dgb
+
+[Install]
+WantedBy=multi-user.target
