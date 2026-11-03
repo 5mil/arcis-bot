@@ -35,6 +35,8 @@ cd arcis-bot
 - `tools/` — helper scripts
 
 ## Roadmap
+- [24-hour shadow](docs/SHADOW.md) — clean read-only run before live
+
 - [Wallets](docs/WALLETS.md) — 5% refuel / 95% reward split (paper)
 
 - [Phase 2 skeleton](docs/PHASE2.md) — enablement gate + live executor (disabled)
