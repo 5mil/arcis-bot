@@ -24,7 +24,10 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    run_cmd.addPassthruArgs();
+    // Zig 0.18-dev has addPassthruArgs; Zig 0.16 (VPS toolchain) uses b.args.
+    if (comptime @hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run_cmd.addPassthruArgs();
+    } else if (b.args) |a| run_cmd.addArgs(a);
     b.step("run", "Run the replay CLI").dependOn(&run_cmd.step);
 
     // Unit tests (in-module)
