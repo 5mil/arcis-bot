@@ -1,0 +1,12 @@
+[Unit]
+Description=Arcis hearth encrypted snapshot (Track B #11; arcis-hearth format, keeps 8 in /var/backups/arcis-hearth)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/arcis-kb/bin/arcis-hearth-sync snapshot
+Nice=15
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
