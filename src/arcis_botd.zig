@@ -36,6 +36,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const tools_hook = @import("tools_hook.zig");
 pub const recall = @import("recall.zig");
+/// goj30 (t361u): deterministic calculator (chat command /calc, arithmetic hints, POST /calc).
+pub const calc = @import("calc.zig");
 
 pub const Fact = struct { id: []const u8, t: i64, text: []const u8 };
 pub const Routine = struct {
@@ -277,6 +279,11 @@ pub const Bot = struct {
     pub fn chatOpts(self: *Bot, a: Allocator, session_in: []const u8, message: []const u8, use_memory: bool) !ChatOut {
         const session = try sanitize(a, if (session_in.len == 0) "default" else session_in);
         const spath = try std.fmt.allocPrint(a, "sessions/{s}.json", .{session});
+        // goj30: "/calc ..." is answered by the deterministic calculator, never by a model.
+        if (try calc.command(a, message)) |ans| {
+            try self.appendTurn(a, spath, message, ans);
+            return .{ .reply = ans, .memory = &.{}, .session = session, .answered_by = "calculator" };
+        }
         self.mu.lockUncancelable(self.io);
         const facts = self.loadOr(Fact, a, "memory.json");
         const hist = self.loadOr(Msg, a, spath);
@@ -293,6 +300,7 @@ pub const Bot = struct {
                 try ids.append(a, f.id);
             }
         }
+        try calc.hintInto(a, &sys.writer, message); // goj30: computed values for any arithmetic in the message
         var msgs: std.ArrayList(Msg) = .empty;
         try msgs.append(a, .{ .role = "system", .content = sys.written() });
         const keep = 16;
@@ -319,6 +327,17 @@ pub const Bot = struct {
         try nh.append(a, .{ .role = "assistant", .content = reply });
         try self.saveJson(a, spath, nh.items);
         return .{ .reply = reply, .memory = ids.items, .session = session, .answered_by = routed.by };
+    }
+
+    /// Append one user/assistant turn to a session file (under the hearth lock).
+    pub fn appendTurn(self: *Bot, a: Allocator, spath: []const u8, user: []const u8, reply: []const u8) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var nh: std.ArrayList(Msg) = .empty;
+        try nh.appendSlice(a, self.loadOr(Msg, a, spath));
+        try nh.append(a, .{ .role = "user", .content = user });
+        try nh.append(a, .{ .role = "assistant", .content = reply });
+        try self.saveJson(a, spath, nh.items);
     }
 
     // ---------------- routines ----------------
@@ -496,6 +515,20 @@ fn handle(bot: *Bot, a: Allocator, req: *std.http.Server.Request) !void {
         const out = bot.chatOpts(a, in.session, in.message, in.memory) catch |e|
             return respondJson(req, a, .bad_gateway, .{ .@"error" = @errorName(e) });
         return respondJson(req, a, .ok, out);
+    }
+    // goj30: deterministic calculator. {expr} or {op, xs, ys}; never touches a model.
+    if (method == .POST and std.mem.eql(u8, path, "/calc")) {
+        const In = struct { expr: []const u8 = "", op: []const u8 = "", xs: []const f64 = &.{}, ys: []const f64 = &.{} };
+        const in = std.json.parseFromSliceLeaky(In, a, body, .{ .ignore_unknown_fields = true }) catch
+            return respondJson(req, a, .bad_request, .{ .@"error" = "bad_json" });
+        if (in.op.len > 0) {
+            const op = calc.opFromName(in.op) orelse return respondJson(req, a, .bad_request, .{ .@"error" = "unknown_op" });
+            if (in.xs.len > calc.max_series or in.ys.len > calc.max_series) return respondJson(req, a, .bad_request, .{ .@"error" = "TooLong" });
+            const v = calc.runOp(op, in.xs, in.ys) catch |e| return respondJson(req, a, .bad_request, .{ .@"error" = @errorName(e) });
+            return respondJson(req, a, .ok, .{ .op = @tagName(op), .value = v, .deterministic = true });
+        }
+        const v = calc.eval(in.expr, &.{}) catch |e| return respondJson(req, a, .bad_request, .{ .@"error" = @errorName(e) });
+        return respondJson(req, a, .ok, .{ .expr = in.expr, .value = v, .deterministic = true });
     }
     if (std.mem.eql(u8, path, "/memory")) {
         if (method == .GET) {
@@ -729,6 +762,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = tools_hook;
+    _ = calc;
 }
 
 const feed_cap: usize = 12 * 1024;

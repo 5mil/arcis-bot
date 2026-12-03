@@ -56,6 +56,20 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
         return true;
     };
     const spath = try std.fmt.allocPrint(a, "sessions/{s}.json", .{session});
+    // goj30: "/calc ..." is answered by the deterministic calculator (one SSE chunk), never by a model.
+    if (try botd.calc.command(a, in.message)) |ans| {
+        try bot.appendTurn(a, spath, in.message, ans);
+        var cbuf: [4096]u8 = undefined;
+        var cw = try req.respondStreaming(&cbuf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "cache-control", .value = "no-store" },
+        } } });
+        try sse(&cw, try std.json.Stringify.valueAlloc(a, .{ .choices = .{.{ .index = 0, .delta = .{ .content = ans } }} }, .{}));
+        try sse(&cw, try std.json.Stringify.valueAlloc(a, .{ .arcis_done = true, .reply = ans, .memory = [_][]const u8{}, .session = session, .fallback = false, .answered_by = "calculator" }, .{}));
+        try sse(&cw, "[DONE]");
+        try cw.end();
+        return true;
+    }
     bot.mu.lockUncancelable(bot.io);
     const facts = bot.loadOr(botd.Fact, a, "memory.json");
     const hist = bot.loadOr(botd.Msg, a, spath);
@@ -72,6 +86,7 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
             try ids.append(a, f.id);
         }
     }
+    try botd.calc.hintInto(a, &sys.writer, in.message); // goj30: computed values for arithmetic in the message
     var msgs: std.ArrayList(botd.Msg) = .empty;
     try msgs.append(a, .{ .role = "system", .content = sys.written() });
     const start = if (hist.len > stream_history) hist.len - stream_history else 0;
