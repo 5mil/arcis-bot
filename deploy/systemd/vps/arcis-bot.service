@@ -1,0 +1,55 @@
+# ITEM-5: Arcis Bot daemon (VPS). Loopback 127.0.0.1:8130, hearth /var/lib/arcis.
+# AI only via the local Arcis engine /v1 (127.0.0.1:8080). No cloud AI, no keys,
+# no wallets, no orders. Network limited to localhost.
+[Unit]
+Description=Arcis Bot daemon (hearth /var/lib/arcis, engine /v1 only, loopback 127.0.0.1:8130)
+After=network.target arcis-engine.service
+Wants=arcis-engine.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=arcis-bot
+Group=arcis-bot
+WorkingDirectory=/var/lib/arcis
+Environment=ARCIS_HEARTH=/var/lib/arcis
+Environment=ARCIS_ENGINE=http://127.0.0.1:8080
+Environment=ARCIS_MODEL=qwen3-4b-instruct
+Environment=ARCIS_BOT_PORT=8130
+Environment=ARCIS_TICK_S=30
+ExecStart=/opt/arcis-bot/bin/arcis-botd
+Restart=always
+RestartSec=3
+UMask=0077
+Nice=5
+MemoryMax=512M
+TasksMax=128
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arcis
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,42 @@
+# Track E: refresh the local paper price-feed cache (SQLite + latest.json).
+# Needs outbound HTTPS to keyless public market-data feeds (Crypto.com, Binance).
+# Opens no listeners. PAPER ONLY.
+[Unit]
+Description=Arcis paper desk feed-cache refresh (Crypto.com / Binance, local SQLite)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=arcis-bot
+Group=arcis-bot
+WorkingDirectory=/var/lib/arcis/dgb
+Environment=ARCIS_CACHE_DIR=/var/lib/arcis/dgb/cache
+Environment=ARCIS_BACKTEST_DIR=/var/lib/arcis/dgb/backtest
+Environment=ARCIS_QUEUE_MIRROR=/srv/arcis/research/queue
+ExecStart=/usr/bin/python3 /opt/arcis/desk-aux/desk_aux.py refresh
+TimeoutStartSec=600
+Nice=10
+MemoryMax=128M
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arcis/dgb /srv/arcis/research/queue
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
