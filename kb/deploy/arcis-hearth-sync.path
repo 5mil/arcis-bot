@@ -1,0 +1,9 @@
+[Unit]
+Description=Run arcis-hearth-sync when the PC drops a hearth bundle in /srv/arcispc/inbox (Track B #11)
+
+[Path]
+PathExistsGlob=/srv/arcispc/inbox/pc-hearth-*.arcis-hearth
+MakeDirectory=no
+
+[Install]
+WantedBy=paths.target
