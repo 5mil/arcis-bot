@@ -14,7 +14,12 @@ pub const LiveFeed = struct {
     daily_dgb: []dgb.engine.DailyClose = &.{},
     daily_maj: [3][]dgb.engine.DailyClose = .{ &.{}, &.{}, &.{} },
     spot: [3]f64 = .{ 0, 0, 0 },
+    /// BTC/LTC/SOL close aligned with `hourly` (kept so the on-disk cache is complete).
+    spot_close: [][3]f64 = &.{},
     source: []const u8 = "none",
+    /// True when the last successful fetch came from the local cache (online refresh failed).
+    stale: bool = false,
+    cache_path: []const u8 = "cache/latest.json",
     window: usize = 99,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) LiveFeed {
@@ -23,6 +28,7 @@ pub const LiveFeed = struct {
 
     pub fn deinit(self: *LiveFeed) void {
         self.gpa.free(self.hourly);
+        self.gpa.free(self.spot_close);
         self.gpa.free(self.daily_dgb);
         for (self.daily_maj) |d| self.gpa.free(d);
         self.* = undefined;
@@ -44,30 +50,138 @@ pub const LiveFeed = struct {
         };
     }
 
-    fn fetchInto(self: *LiveFeed, now_ms: i64) !void {
-        // free previous
+    fn clear(self: *LiveFeed) void {
         self.gpa.free(self.hourly);
+        self.gpa.free(self.spot_close);
         self.gpa.free(self.daily_dgb);
         for (self.daily_maj) |d| self.gpa.free(d);
         self.hourly = &.{};
+        self.spot_close = &.{};
         self.daily_dgb = &.{};
         self.daily_maj = .{ &.{}, &.{}, &.{} };
+        self.spot = .{ 0, 0, 0 };
+    }
+
+    /// Read cache first, then try an online refresh. On outage, serve the cache
+    /// with source="cache" and stale=true. Never makes the desk offline-only.
+    /// Override the path via `cache_path` (dgb-routine sets it from ARCIS_FEED_CACHE).
+    fn fetchInto(self: *LiveFeed, now_ms: i64) !void {
+        const cached = self.loadCache(now_ms);
 
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
         defer client.deinit();
 
-        // try Crypto.com first
-        if (self.fetchCrypto(&client, now_ms)) |_| {
-            self.source = "cryptocom";
+        const online: ?[]const u8 = blk: {
+            if (self.fetchCrypto(&client, now_ms)) |_| break :blk "cryptocom" else |_| {}
+            if (self.fetchBinance(&client, now_ms)) |_| break :blk "binance" else |_| {}
+            break :blk null;
+        };
+        if (online) |src| {
+            self.source = src;
+            self.stale = false;
+            self.writeCache(now_ms) catch {};
+            if (cached) |c| {
+                var tmp = c;
+                tmp.deinit(self.gpa);
+            }
             return;
-        } else |_| {}
+        }
+        if (cached) |c| {
+            self.installCache(c);
+            self.source = "cache";
+            self.stale = true;
+            return;
+        }
+        return error.FeedDown;
+    }
 
-        // fallback
-        try self.fetchBinance(&client, now_ms);
-        self.source = "binance";
+    const Cached = struct {
+        hourly: []dgb.Bar,
+        spot_close: [][3]f64,
+        daily_dgb: []dgb.engine.DailyClose,
+        daily_maj: [3][]dgb.engine.DailyClose,
+        spot: [3]f64,
+        fn deinit(self: *const Cached, gpa: std.mem.Allocator) void {
+            gpa.free(self.hourly);
+            gpa.free(self.spot_close);
+            gpa.free(self.daily_dgb);
+            for (self.daily_maj) |d| gpa.free(d);
+        }
+    };
+
+    fn installCache(self: *LiveFeed, c: Cached) void {
+        self.clear();
+        self.hourly = c.hourly;
+        self.spot_close = c.spot_close;
+        self.daily_dgb = c.daily_dgb;
+        self.daily_maj = c.daily_maj;
+        self.spot = c.spot;
+    }
+
+    fn loadCache(self: *LiveFeed, now_ms: i64) ?Cached {
+        const path = self.cache_path;
+        const bytes = readFileAuto(self.io, self.gpa, path) catch return null;
+        defer self.gpa.free(bytes);
+        var set = parseCache(self.gpa, bytes) catch return null;
+        // keep only bars already closed by now_ms, last `window` hours
+        var k: usize = set.hourly.len;
+        while (k > 0 and set.hourly[k - 1].t + hour_ms > now_ms) k -= 1;
+        if (k == 0) {
+            set.deinit(self.gpa);
+            return null;
+        }
+        const lo = if (k > self.window) k - self.window else 0;
+        const hourly = self.gpa.alloc(dgb.Bar, k - lo) catch {
+            set.deinit(self.gpa);
+            return null;
+        };
+        const spots = self.gpa.alloc([3]f64, k - lo) catch {
+            self.gpa.free(hourly);
+            set.deinit(self.gpa);
+            return null;
+        };
+        @memcpy(hourly, set.hourly[lo..k]);
+        @memcpy(spots, set.spot_close[lo..k]);
+        // daily: completed days only
+        const dgb_d = trimDaily(self.gpa, set.daily_dgb, now_ms) catch {
+            self.gpa.free(hourly);
+            self.gpa.free(spots);
+            set.deinit(self.gpa);
+            return null;
+        };
+        var maj: [3][]dgb.engine.DailyClose = .{ &.{}, &.{}, &.{} };
+        var mi: usize = 0;
+        while (mi < 3) : (mi += 1) {
+            maj[mi] = trimDaily(self.gpa, set.daily_maj[mi], now_ms) catch {
+                self.gpa.free(hourly);
+                self.gpa.free(spots);
+                self.gpa.free(dgb_d);
+                for (maj[0..mi]) |d| self.gpa.free(d);
+                set.deinit(self.gpa);
+                return null;
+            };
+        }
+        const spot = spots[spots.len - 1];
+        set.deinit(self.gpa);
+        return .{
+            .hourly = hourly,
+            .spot_close = spots,
+            .daily_dgb = dgb_d,
+            .daily_maj = maj,
+            .spot = spot,
+        };
+    }
+
+    fn writeCache(self: *LiveFeed, now_ms: i64) !void {
+        if (self.hourly.len == 0 or self.spot_close.len != self.hourly.len) return;
+        const path = self.cache_path;
+        const bytes = try stringifyCache(self.gpa, self.source, now_ms, self.hourly, self.spot_close, self.daily_dgb, self.daily_maj, self.spot);
+        defer self.gpa.free(bytes);
+        try writeFileAuto(self.io, path, bytes);
     }
 
     fn fetchCrypto(self: *LiveFeed, client: *std.http.Client, now_ms: i64) !void {
+        self.clear();
         const dgb_raw = try get(self.gpa, client, "https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=DGB_USD&timeframe=1h&count=120");
         defer self.gpa.free(dgb_raw);
         const btc_raw = try get(self.gpa, client, "https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=BTC_USDT&timeframe=1h&count=120");
@@ -90,6 +204,7 @@ pub const LiveFeed = struct {
     }
 
     fn fetchBinance(self: *LiveFeed, client: *std.http.Client, now_ms: i64) !void {
+        self.clear();
         const base = "https://data-api.binance.vision/api/v3/klines?interval=1h&limit=120&symbol=";
         const dgb_raw = try get(self.gpa, client, base ++ "DGBUSDT");
         defer self.gpa.free(dgb_raw);
@@ -142,7 +257,10 @@ pub const LiveFeed = struct {
         const start = if (n > self.window) n - self.window else 0;
         const hourly = try self.gpa.alloc(dgb.Bar, n - start);
         @memcpy(hourly, tmp[start..n]);
+        const sc = try self.gpa.alloc([3]f64, n - start);
+        @memcpy(sc, spots[start..n]);
         self.hourly = hourly;
+        self.spot_close = sc;
         self.spot = spots[n - 1];
 
         // derive daily closes (last hourly close of each UTC day)
@@ -257,4 +375,149 @@ fn numI(v: std.json.Value) !i64 {
         .string => |s| std.fmt.parseInt(i64, s, 10),
         else => error.BadNumber,
     };
+}
+
+
+fn trimDaily(gpa: std.mem.Allocator, xs: []const dgb.engine.DailyClose, now_ms: i64) ![]dgb.engine.DailyClose {
+    var k: usize = xs.len;
+    while (k > 0 and xs[k - 1].t + day_ms > now_ms) k -= 1;
+    const out = try gpa.alloc(dgb.engine.DailyClose, k);
+    if (k > 0) @memcpy(out, xs[0..k]);
+    return out;
+}
+
+const RawCache = struct {
+    source: []const u8 = "cache",
+    saved_at: i64 = 0,
+    hourly: []const [8]f64,
+    daily: struct { DGB: []const [2]f64, BTC: []const [2]f64, LTC: []const [2]f64, SOL: []const [2]f64 },
+    spot: [3]f64 = .{ 0, 0, 0 },
+};
+
+const ParsedCache = struct {
+    hourly: []dgb.Bar,
+    spot_close: [][3]f64,
+    daily_dgb: []dgb.engine.DailyClose,
+    daily_maj: [3][]dgb.engine.DailyClose,
+    spot: [3]f64,
+    fn deinit(self: *ParsedCache, gpa: std.mem.Allocator) void {
+        gpa.free(self.hourly);
+        gpa.free(self.spot_close);
+        gpa.free(self.daily_dgb);
+        for (self.daily_maj) |d| gpa.free(d);
+    }
+};
+
+fn toDaily(gpa: std.mem.Allocator, raw: []const [2]f64) ![]dgb.engine.DailyClose {
+    const out = try gpa.alloc(dgb.engine.DailyClose, raw.len);
+    for (raw, 0..) |r, i| out[i] = .{ .t = @intFromFloat(r[0]), .c = r[1] };
+    return out;
+}
+
+fn parseCache(gpa: std.mem.Allocator, bytes: []const u8) !ParsedCache {
+    const parsed = try std.json.parseFromSlice(RawCache, gpa, bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const r = parsed.value;
+    if (r.hourly.len == 0) return error.NoData;
+    const hourly = try gpa.alloc(dgb.Bar, r.hourly.len);
+    errdefer gpa.free(hourly);
+    const spot = try gpa.alloc([3]f64, r.hourly.len);
+    errdefer gpa.free(spot);
+    for (r.hourly, 0..) |x, i| {
+        hourly[i] = .{ .t = @intFromFloat(x[0]), .o = x[1], .h = x[2], .l = x[3], .c = x[4] };
+        spot[i] = .{ x[5], x[6], x[7] };
+    }
+    const last = if (r.spot[0] != 0 or r.spot[1] != 0 or r.spot[2] != 0) r.spot else spot[spot.len - 1];
+    return .{
+        .hourly = hourly,
+        .spot_close = spot,
+        .daily_dgb = try toDaily(gpa, r.daily.DGB),
+        .daily_maj = .{ try toDaily(gpa, r.daily.BTC), try toDaily(gpa, r.daily.LTC), try toDaily(gpa, r.daily.SOL) },
+        .spot = last,
+    };
+}
+
+fn stringifyCache(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    saved_at: i64,
+    hourly: []const dgb.Bar,
+    spots: []const [3]f64,
+    daily_dgb: []const dgb.engine.DailyClose,
+    daily_maj: [3][]const dgb.engine.DailyClose,
+    last_spot: [3]f64,
+) ![]u8 {
+    const rows = try gpa.alloc([8]f64, hourly.len);
+    defer gpa.free(rows);
+    for (hourly, 0..) |b, i| {
+        const s = spots[i];
+        rows[i] = .{ @floatFromInt(b.t), b.o, b.h, b.l, b.c, s[0], s[1], s[2] };
+    }
+    const d_dgb = try gpa.alloc([2]f64, daily_dgb.len);
+    defer gpa.free(d_dgb);
+    for (daily_dgb, 0..) |d, i| d_dgb[i] = .{ @floatFromInt(d.t), d.c };
+    var d_maj: [3][][2]f64 = undefined;
+    var mi: usize = 0;
+    while (mi < 3) : (mi += 1) {
+        const src = daily_maj[mi];
+        const out = try gpa.alloc([2]f64, src.len);
+        for (src, 0..) |d, i| out[i] = .{ @floatFromInt(d.t), d.c };
+        d_maj[mi] = out;
+    }
+    defer {
+        for (d_maj) |d| gpa.free(d);
+    }
+    const payload = .{
+        .source = source,
+        .saved_at = saved_at,
+        .hourly = rows,
+        .daily = .{ .DGB = d_dgb, .BTC = d_maj[0], .LTC = d_maj[1], .SOL = d_maj[2] },
+        .spot = last_spot,
+    };
+    return std.json.Stringify.valueAlloc(gpa, payload, .{});
+}
+
+fn writeFileAuto(io: std.Io, path: []const u8, data: []const u8) !void {
+    if (std.fs.path.isAbsolute(path)) {
+        const dir_path = std.fs.path.dirname(path) orelse return error.BadPath;
+        const name = std.fs.path.basename(path);
+        var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = name, .data = data });
+    } else {
+        if (std.fs.path.dirname(path)) |d| {
+            if (d.len > 0) std.Io.Dir.cwd().createDirPath(io, d) catch {};
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+    }
+}
+
+fn readFileAuto(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        const dir_path = std.fs.path.dirname(path) orelse return error.BadPath;
+        const name = std.fs.path.basename(path);
+        var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+        defer dir.close(io);
+        return dir.readFileAlloc(io, name, gpa, .limited(32 << 20));
+    }
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(32 << 20));
+}
+
+test "cache json roundtrip" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"source":"cryptocom","saved_at":1,"hourly":[[1000,1,2,0.5,1.5,10,3,4],[4600000,1.5,2,1,1.8,11,3.1,4.1]],"daily":{"DGB":[[0,1.5]],"BTC":[[0,10]],"LTC":[[0,3]],"SOL":[[0,4]]},"spot":[11,3.1,4.1]}
+    ;
+    var set = try parseCache(gpa, raw);
+    defer set.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), set.hourly.len);
+    try std.testing.expectEqual(@as(f64, 1.5), set.hourly[0].c);
+    try std.testing.expectEqual(@as(f64, 10), set.spot_close[0][0]);
+    const bytes = try stringifyCache(gpa, "cryptocom", 1, set.hourly, set.spot_close, set.daily_dgb, set.daily_maj, set.spot);
+    defer gpa.free(bytes);
+    var set2 = try parseCache(gpa, bytes);
+    defer set2.deinit(gpa);
+    try std.testing.expectEqual(set.hourly[1].c, set2.hourly[1].c);
+    try std.testing.expectEqual(set.spot_close[1][2], set2.spot_close[1][2]);
+    try std.testing.expectEqual(set.daily_dgb[0].c, set2.daily_dgb[0].c);
 }
