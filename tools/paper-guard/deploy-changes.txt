@@ -1,0 +1,13 @@
+t365u deploy changes on the old VPS (203.161.50.124, user goji), 2026-12-03 11:28 ET:
+
+1. New directory /opt/arcis/paper/guard/ (desk_guard.py, post.py, test_desk_guard.py, caps.json + outputs).
+
+2. goji crontab, two appended lines:
+# t365u 2026-12-03 paper desk guard sidecar (advisory, PAPER ONLY, read-only on ledgers; rollback: bash /opt/arcis/paper/backups/t365u-guard-20261203/rollback.sh)
+20 * * * * /usr/bin/flock -w 240 /opt/arcis/paper/.run.lock /usr/bin/timeout 120 /usr/bin/nice -n 10 /usr/bin/python3 /opt/arcis/paper/guard/post.py >> /opt/arcis/paper/guard/cron.err 2>&1
+
+3. /opt/arcis/paper/run_report.sh (additive):
+-  [ $rc -ne 0 ] && printf 'ALERT report.py exited rc=%s\n' "$rc"; echo; } >>"$L/report.log"
++  [ $rc -ne 0 ] && printf 'ALERT report.py exited rc=%s\n' "$rc"
++  /usr/bin/timeout 60 /usr/bin/nice -n 10 /usr/bin/python3 "$D/guard/post.py" --report 2>&1 || printf 'desk guard section skipped\n'   # t365u 2026-12-03 advisory guard section (additive)
++  echo; } >>"$L/report.log"

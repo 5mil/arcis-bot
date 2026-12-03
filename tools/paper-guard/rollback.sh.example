@@ -1,0 +1,16 @@
+#!/bin/bash
+# t365u rollback (paper desk guard sidecar, 2026-12-03). Run on the OLD VPS (203.161.50.124) as goji:
+#   bash /opt/arcis/paper/backups/t365u-guard-20261203/rollback.sh
+# Restores goji's crontab and run_report.sh from before t365u and moves guard/ aside (nothing is deleted).
+# Ledger state was never written by the guard; the state tarball here is only a safety copy (not restored by default;
+# pass --restore-state to also restore it, which you should NOT need).
+set -eu
+B=/opt/arcis/paper/backups/t365u-guard-20261203; D=/opt/arcis/paper
+exec 9>"$D/.run.lock"; flock -w 300 9
+crontab "$B/crontab.before"
+cp -p "$B/run_report.sh.before" "$D/run_report.sh"
+if [ -d "$D/guard" ]; then mv "$D/guard" "$B/guard.removed-$(date -u +%Y%m%dT%H%M%SZ)"; fi
+if [ "${1:-}" = "--restore-state" ]; then tar xzf "$B/ledger-state.tgz" -C "$D"; fi
+crontab -l | grep -c "guard/post.py" && { echo "rollback FAILED: guard line still in crontab"; exit 1; } || true
+sha256sum -c "$B/SHA256SUMS.before" --ignore-missing | grep -v ": OK" || true
+echo "t365u rollback done: crontab + run_report.sh restored, guard/ moved into $B"
