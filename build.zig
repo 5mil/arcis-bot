@@ -46,7 +46,9 @@ pub fn build(b: *std.Build) void {
     // goj30 (t361u): framework modules shared by arcis-botd and the paper tick (pure Zig, std only, paper only).
     const calc_mod = b.createModule(.{ .root_source_file = b.path("src/calc.zig"), .target = target, .optimize = optimize });
     const dlog_mod = b.createModule(.{ .root_source_file = b.path("src/decision_log.zig"), .target = target, .optimize = optimize });
-    const goj30_mods = [_]*std.Build.Module{ calc_mod, dlog_mod };
+    const risk_mod = b.createModule(.{ .root_source_file = b.path("src/risk_review.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "calc", .module = calc_mod }} });
+    desk_mod.addImport("risk_review", risk_mod);
+    const goj30_mods = [_]*std.Build.Module{ calc_mod, dlog_mod, risk_mod, desk_mod };
 
     const routine_mod = b.createModule(.{
         .root_source_file = b.path("src/dgb_routine.zig"),
@@ -57,6 +59,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "dgb_desk", .module = desk_mod },
             .{ .name = "live_feed", .module = live_mod },
             .{ .name = "decision_log", .module = dlog_mod },
+            .{ .name = "risk_review", .module = risk_mod },
         },
     });
 
@@ -107,6 +110,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "calc", .module = calc_mod },
             .{ .name = "decision_log", .module = dlog_mod },
+            .{ .name = "risk_review", .module = risk_mod },
         },
     });
     const botd = b.addExecutable(.{ .name = "arcis-botd", .root_module = botd_mod });
