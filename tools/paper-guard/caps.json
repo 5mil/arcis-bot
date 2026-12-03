@@ -1,0 +1,7 @@
+{
+  "_note": "t365u 2026-12-03: advisory risk caps for the $20 cron paper ledgers (the arcis-bot S1/S5 caps 25%/90%/25%/24 are for ~$1000 ledgers). small_buy_usd: buys at or under this are never vetoed on position/exposure, so a normal $5 buy passes. Edit and the next run uses it. PAPER ONLY; nothing here blocks a fill.",
+  "default": {"max_position_frac": 0.40, "max_exposure_frac": 0.95, "max_drawdown_from_peak": 0.35, "max_trades_per_tick": 24, "small_buy_usd": 5.25},
+  "ledgers": {
+    "S1F": {}, "S1X": {}, "S1XG": {}, "GRIDC": {}, "LCG": {}, "LCR": {}, "SOLF": {}
+  }
+}
