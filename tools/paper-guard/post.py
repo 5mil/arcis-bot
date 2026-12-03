@@ -36,9 +36,13 @@ def fnum(x, d=0.0):
     except Exception: return d
 
 def rcsv(p):
+    """Rows of a CSV; a trailing line without its newline (a writer mid-append, e.g. GRIDC under its own lock) is skipped
+    and picked up complete on the next run."""
     try:
-        with open(p, newline="") as f: return list(csv.DictReader(f))
+        with open(p, newline="") as f: txt = f.read()
     except FileNotFoundError: return []
+    if txt and not txt.endswith("\n"): txt = txt[:txt.rfind("\n") + 1]
+    return list(csv.DictReader(txt.splitlines(True)))
 
 def rjson(p, d=None):
     try:
@@ -149,7 +153,8 @@ def live_exposure(name, L, S):
     if name == "LCG":
         rows = rcsv(os.path.join(DESK, L["eq"]))
         if not rows: return None
-        r = rows[-1]; coin = sum(fnum(v) for k, v in r.items() if k and k.endswith("_usd") and k not in ("value_usd", "hold5050_usd"))
+        # LCG.equity.csv: <C>_usd is the sleeve's USD CASH; coin value = <C>_coin * <C>_mid
+        r = rows[-1]; coin = sum(fnum(r.get(k)) * fnum(r.get(k[:-5] + "_mid")) for k in r if k and k.endswith("_coin"))
         return coin / last[1]
     return None
 

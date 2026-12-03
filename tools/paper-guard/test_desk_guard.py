@@ -95,6 +95,21 @@ class Sidecar(unittest.TestCase):
         last = [json.loads(l) for l in open(os.path.join(self.g, "decisions.jsonl"))][-1]
         self.assertTrue(any(json.loads(l).get("mode") == "live" for l in open(os.path.join(self.g, "decisions.jsonl"))))
         s3, _, _ = self.post.scan(); self.assertEqual(s3["S1F"]["new"], 0)   # idempotent
+    def test_partial_trailing_row_is_skipped_then_read(self):
+        p = os.path.join(self.d, "state/S1F.trades.csv")
+        with open(p, "a") as f: f.write("2026-11-09T10:00:00+00:00,S1F,BUY,DGB,17")
+        self.assertEqual(self.post.scan()[0]["S1F"]["new"], 3)
+        with open(p, "a") as f: f.write("00,0.0029,4.93,grid\n")
+        s, _, _ = self.post.scan(); self.assertEqual(s["S1F"], dict(new=1, entries=1, vetoes=0))
+        last = [json.loads(l) for l in open(os.path.join(self.g, "decisions.jsonl")) if '"decision"' in l][-1]
+        self.assertEqual(last["qty"], 1700.0)
+    def test_lcg_exposure_uses_coin_times_mid_not_cash(self):
+        wcsv(os.path.join(self.d, "state/LCG.trades.csv"), ["bar_utc", "action", "coin", "qty", "price", "quote", "usd", "note"],
+             [["2026-11-04T16:06:53Z", "init_buy", "DGB", 1000, 0.003, 3, 3, "start"]])
+        wcsv(os.path.join(self.d, "state/LCG.equity.csv"), ["bar_utc", "value_usd", "hold5050_usd", "DGB_usd", "DGB_coin", "DGB_k", "DGB_mid", "BC2_usd", "BC2_coin", "BC2_k", "BC2_mid"],
+             [["2026-12-03T15:00:10Z", 20.0, 18.0, 4.0, 2000, 0, 0.0025, 4.0, 100, 1, 0.07]])
+        L = self.post.ledgers()["LCG"]; S = self.post.Series(self.post.series("LCG", L))
+        self.assertAlmostEqual(self.post.live_exposure("LCG", L, S), (2000 * 0.0025 + 100 * 0.07) / 20.0)
     def test_replay_writes_nothing(self):
         import io, contextlib
         with contextlib.redirect_stdout(io.StringIO()) as o: self.post.replay()
