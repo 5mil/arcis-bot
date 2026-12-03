@@ -1,0 +1,54 @@
+# Track A: Arcis chat-quality gateway (routing small<->big, thinking toggle, answer check, persona,
+# rolling summaries, SSE streaming). Loopback 127.0.0.1:8150 only; talks only to localhost (engine /v1,
+# llama-server ports). No cloud AI, no keys, no model starts/stops (a cold big model wakes only through
+# its existing wake-on-demand proxy, and only when RAM allows).
+[Unit]
+Description=Arcis chat-quality gateway (127.0.0.1:8150; routes qwen3-4b <-> gpt-oss-20b via engine /v1)
+After=network.target arcis-engine.service
+Wants=arcis-engine.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=arcis-chatq
+Group=arcis-chatq
+Environment=CHATQ_PORT=8150
+Environment=CHATQ_ENGINE=http://127.0.0.1:8080
+Environment=CHATQ_SMALL=qwen3-4b-instruct
+Environment=CHATQ_BIG=gpt-oss-20b
+Environment=CHATQ_BIG_WARM_URL=http://127.0.0.1:8181/health
+Environment=CHATQ_STATE=/var/lib/arcis-chatq
+Environment=CHATQ_PERSONA=/opt/arcis-chatq/persona/arcis.md
+ExecStart=/usr/bin/python3 /opt/arcis-chatq/arcis_chatq.py
+StateDirectory=arcis-chatq
+StateDirectoryMode=0700
+Restart=always
+RestartSec=3
+UMask=0077
+Nice=5
+MemoryMax=256M
+TasksMax=128
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
