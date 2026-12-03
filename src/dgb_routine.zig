@@ -47,7 +47,7 @@ pub const Routine = struct {
         var aw: std.Io.Writer.Allocating = .init(self.gpa);
         defer aw.deinit();
         const w = &aw.writer;
-        try w.print("{d} dgb-desk-tick source={s} bars={d} events={d}\n", .{ now_ms, self.feed.source, self.feed.hourly.len, ls.list.items.len });
+        try w.print("{d} dgb-desk-tick source={s} stale={s} bars={d} events={d}\n", .{ now_ms, self.feed.source, if (self.feed.stale) "true" else "false", self.feed.hourly.len, ls.list.items.len });
         const px = if (self.feed.hourly.len > 0)
             dgb.Prices{ .dgb = self.feed.hourly[self.feed.hourly.len - 1].c, .maj = self.feed.spot }
         else
@@ -101,6 +101,9 @@ pub fn main(init: std.process.Init) !void {
 
     var r = try Routine.init(gpa, io, hdir);
     defer r.deinit();
+    if (init.environ_map.get("ARCIS_FEED_CACHE")) |p| {
+        if (p.len > 0) r.feed.cache_path = p;
+    }
 
     while (true) {
         const now_ts = std.Io.Clock.real.now(io);
