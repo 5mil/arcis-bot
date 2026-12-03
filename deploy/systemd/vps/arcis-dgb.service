@@ -1,0 +1,40 @@
+# ITEM-5: DGB paper desk tick (PAPER ONLY). Needs outbound HTTPS to public,
+# keyless market-data feeds (Crypto.com, Binance fallback). Opens no listeners.
+# Hearth: /var/lib/arcis/dgb/zig-out/hearth (dgb-routine writes relative to cwd).
+[Unit]
+Description=Arcis DGB desk paper tick (S1 + S5, paper only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=arcis-bot
+Group=arcis-bot
+WorkingDirectory=/var/lib/arcis/dgb
+Environment=HEARTH=/var/lib/arcis/dgb/zig-out/hearth
+ExecStart=/opt/arcis-bot/bin/dgb-routine
+TimeoutStartSec=300
+UMask=0077
+Nice=10
+MemoryMax=256M
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arcis/dgb
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

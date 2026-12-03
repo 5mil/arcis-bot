@@ -7,14 +7,14 @@ Wants=network-online.target
 Type=oneshot
 User=arcis
 Group=arcis
-WorkingDirectory=/home/arcis/arcis-bot
+WorkingDirectory=/opt/arcis/arcis-bot
 Environment=HEARTH=/var/lib/arcis-dgb
-ExecStart=/home/arcis/arcis-bot/zig-out/bin/dgb-routine
+ExecStart=/opt/arcis/arcis-bot/zig-out/bin/dgb-routine
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/arcis-dgb
+ReadWritePaths=/var/lib/arcis-dgb /opt/arcis/arcis-bot/zig-out/hearth
 
 [Install]
 WantedBy=multi-user.target

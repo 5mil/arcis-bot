@@ -86,8 +86,30 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(routine);
     const run_routine = b.addRunArtifact(routine);
     run_routine.step.dependOn(b.getInstallStep());
-    run_routine.addPassthruArgs();
+    // Zig 0.18-dev has addPassthruArgs; Zig 0.16 (VPS toolchain) uses b.args.
+    if (comptime @hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run_routine.addPassthruArgs();
+    } else if (b.args) |a| run_routine.addArgs(a);
     b.step("routine", "One paper tick + observation").dependOn(&run_routine.step);
+
+
+    // ITEM-5: Arcis Bot daemon (loopback, engine /v1 only, hearth /var/lib/arcis).
+    const botd_mod = b.createModule(.{
+        .root_source_file = b.path("src/arcis_botd.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const botd = b.addExecutable(.{ .name = "arcis-botd", .root_module = botd_mod });
+    b.installArtifact(botd);
+    const run_botd = b.addRunArtifact(botd);
+    run_botd.step.dependOn(b.getInstallStep());
+    b.step("botd", "Run the Arcis Bot daemon").dependOn(&run_botd.step);
+
+    const test_step = b.step("test", "Unit tests: arcis-botd + arcis-dgb core");
+    const botd_tests = b.addTest(.{ .root_module = botd_mod });
+    test_step.dependOn(&b.addRunArtifact(botd_tests).step);
+    const dgb_tests = b.addTest(.{ .root_module = dgb_mod });
+    test_step.dependOn(&b.addRunArtifact(dgb_tests).step);
 
     const gen = b.addSystemCommand(&.{ "python3", "tools/gen_dgb_wallet.py" });
     b.step("gen-wallet", "Generate a DigiByte funding keypair").dependOn(&gen.step);
