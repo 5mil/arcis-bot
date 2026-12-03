@@ -59,15 +59,14 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
     // goj30: "/calc ..." is answered by the deterministic calculator (one SSE chunk), never by a model.
     if (try botd.calc.command(a, in.message)) |ans| {
         try bot.appendTurn(a, spath, in.message, ans);
-        var cbuf: [4096]u8 = undefined;
-        var cw = try req.respondStreaming(&cbuf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &.{
-            .{ .name = "content-type", .value = "text/event-stream" },
-            .{ .name = "cache-control", .value = "no-store" },
-        } } });
-        try sse(&cw, try std.json.Stringify.valueAlloc(a, .{ .choices = .{.{ .index = 0, .delta = .{ .content = ans } }} }, .{}));
-        try sse(&cw, try std.json.Stringify.valueAlloc(a, .{ .arcis_done = true, .reply = ans, .memory = [_][]const u8{}, .session = session, .fallback = false, .answered_by = "calculator" }, .{}));
-        try sse(&cw, "[DONE]");
-        try cw.end();
+        try oneShot(req, a, session, ans, "calculator");
+        return true;
+    }
+    // goj30: "/call ..." records a paper call (owner only), same as POST /chat.
+    if (try botd.decisions.callCommand(bot, a, in.message, "chat")) |ans0| {
+        const ans = if (in.memory) ans0 else "Recording paper calls is owner-only.";
+        if (in.memory) try bot.appendTurn(a, spath, in.message, ans);
+        try oneShot(req, a, session, ans, "decision-log");
         return true;
     }
     bot.mu.lockUncancelable(bot.io);
@@ -87,6 +86,7 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
         }
     }
     try botd.calc.hintInto(a, &sys.writer, in.message); // goj30: computed values for arithmetic in the message
+    if (in.memory) try botd.decisions.lessonsInto(bot, a, &sys.writer, in.message); // goj30: past settled lessons
     var msgs: std.ArrayList(botd.Msg) = .empty;
     try msgs.append(a, .{ .role = "system", .content = sys.written() });
     const start = if (hist.len > stream_history) hist.len - stream_history else 0;
@@ -138,6 +138,19 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
     try sse(&bw, "[DONE]");
     try bw.end();
     return true;
+}
+
+/// goj30: a deterministic (no model) reply sent as one OpenAI-style chunk plus the usual done frame.
+fn oneShot(req: *std.http.Server.Request, a: Allocator, session: []const u8, ans: []const u8, by: []const u8) !void {
+    var cbuf: [4096]u8 = undefined;
+    var cw = try req.respondStreaming(&cbuf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &.{
+        .{ .name = "content-type", .value = "text/event-stream" },
+        .{ .name = "cache-control", .value = "no-store" },
+    } } });
+    try sse(&cw, try std.json.Stringify.valueAlloc(a, .{ .choices = .{.{ .index = 0, .delta = .{ .content = ans } }} }, .{}));
+    try sse(&cw, try std.json.Stringify.valueAlloc(a, .{ .arcis_done = true, .reply = ans, .memory = [_][]const u8{}, .session = session, .fallback = false, .answered_by = by }, .{}));
+    try sse(&cw, "[DONE]");
+    try cw.end();
 }
 
 fn sse(bw: *std.http.BodyWriter, data: []const u8) !void {

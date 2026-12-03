@@ -37,7 +37,9 @@ const Allocator = std.mem.Allocator;
 const tools_hook = @import("tools_hook.zig");
 pub const recall = @import("recall.zig");
 /// goj30 (t361u): deterministic calculator (chat command /calc, arithmetic hints, POST /calc).
-pub const calc = @import("calc.zig");
+pub const calc = @import("calc");
+/// goj30 (t361u): decision log + settlement (decisions.json, lessons in memory.json).
+pub const decisions = @import("decisions_hook.zig");
 
 pub const Fact = struct { id: []const u8, t: i64, text: []const u8 };
 pub const Routine = struct {
@@ -87,7 +89,7 @@ pub const Bot = struct {
     /// Track F: requests currently running on the primary engine (load signal for failover).
     inflight: std.atomic.Value(u32) = .init(0),
 
-    fn nowMs(self: *Bot) i64 {
+    pub fn nowMs(self: *Bot) i64 {
         return Io.Clock.real.now(self.io).toMilliseconds();
     }
 
@@ -124,7 +126,7 @@ pub const Bot = struct {
         try self.writeFile(a, path, s);
     }
 
-    fn newId(self: *Bot, a: Allocator, prefix: []const u8) ![]const u8 {
+    pub fn newId(self: *Bot, a: Allocator, prefix: []const u8) ![]const u8 {
         var b: [6]u8 = undefined;
         self.io.random(&b);
         return std.fmt.allocPrint(a, "{s}{d}-{x}", .{ prefix, self.nowMs(), b });
@@ -284,6 +286,12 @@ pub const Bot = struct {
             try self.appendTurn(a, spath, message, ans);
             return .{ .reply = ans, .memory = &.{}, .session = session, .answered_by = "calculator" };
         }
+        // goj30: "/call SYMBOL RATING thesis" records a paper call in the decision log (owner only, no model).
+        if (try decisions.callCommand(self, a, message, "chat")) |ans| {
+            const txt = if (use_memory) ans else "Recording paper calls is owner-only.";
+            if (use_memory) try self.appendTurn(a, spath, message, txt);
+            return .{ .reply = txt, .memory = &.{}, .session = session, .answered_by = "decision-log" };
+        }
         self.mu.lockUncancelable(self.io);
         const facts = self.loadOr(Fact, a, "memory.json");
         const hist = self.loadOr(Msg, a, spath);
@@ -301,6 +309,7 @@ pub const Bot = struct {
             }
         }
         try calc.hintInto(a, &sys.writer, message); // goj30: computed values for any arithmetic in the message
+        if (use_memory) try decisions.lessonsInto(self, a, &sys.writer, message); // goj30: past settled lessons
         var msgs: std.ArrayList(Msg) = .empty;
         try msgs.append(a, .{ .role = "system", .content = sys.written() });
         const keep = 16;
@@ -453,6 +462,7 @@ pub const Bot = struct {
             try self.markRun(a, r.id, now);
             self.runRoutine(a, r) catch |e| std.log.err("routine {s}: {s}", .{ r.id, @errorName(e) });
         }
+        decisions.maybeRun(self, a) catch |e| std.log.err("decisions: {s}", .{@errorName(e)}); // goj30
     }
 
     fn markRun(self: *Bot, a: Allocator, id: []const u8, now: i64) !void {
@@ -529,6 +539,42 @@ fn handle(bot: *Bot, a: Allocator, req: *std.http.Server.Request) !void {
         }
         const v = calc.eval(in.expr, &.{}) catch |e| return respondJson(req, a, .bad_request, .{ .@"error" = @errorName(e) });
         return respondJson(req, a, .ok, .{ .expr = in.expr, .value = v, .deterministic = true });
+    }
+    // goj30: decision log (paper calls + settlement against actual closes).
+    if (std.mem.eql(u8, path, "/decisions")) {
+        if (method == .GET) {
+            bot.mu.lockUncancelable(bot.io);
+            defer bot.mu.unlock(bot.io);
+            const log = decisions.loadLog(bot, a);
+            const start = if (log.len > 200) log.len - 200 else 0;
+            return respondJson(req, a, .ok, .{ .decisions = log[start..], .total = log.len, .paper_only = true });
+        }
+        if (method == .POST) {
+            const in = std.json.parseFromSliceLeaky(decisions.RecordIn, a, body, .{ .ignore_unknown_fields = true }) catch
+                return respondJson(req, a, .bad_request, .{ .@"error" = "bad_json" });
+            const d = decisions.record(bot, a, in) catch |e| return respondJson(req, a, .bad_request, .{ .@"error" = @errorName(e) });
+            return respondJson(req, a, .ok, d);
+        }
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/decisions/settle")) {
+        const imported = try decisions.importOutbox(bot, a);
+        const st = try decisions.settleAll(bot, a, bot.nowMs());
+        return respondJson(req, a, .ok, .{ .imported = imported, .checked = st.checked, .updated = st.updated, .lessons = st.lessons });
+    }
+    if (method == .DELETE and std.mem.startsWith(u8, path, "/decisions/")) {
+        const id = sanitize(a, path["/decisions/".len..]) catch return respondJson(req, a, .bad_request, .{ .@"error" = "bad_id" });
+        bot.mu.lockUncancelable(bot.io);
+        defer bot.mu.unlock(bot.io);
+        var keep: std.ArrayList(decisions.Decision) = .empty;
+        var hit = false;
+        for (decisions.loadLog(bot, a)) |d| {
+            if (std.mem.eql(u8, d.id, id)) {
+                hit = true;
+                if (d.lesson_fact.len > 0) _ = bot.memDelete(a, d.lesson_fact) catch false;
+            } else try keep.append(a, d);
+        }
+        if (hit) try bot.saveJson(a, decisions.log_path, keep.items);
+        return respondJson(req, a, if (hit) .ok else .not_found, .{ .deleted = hit });
     }
     if (std.mem.eql(u8, path, "/memory")) {
         if (method == .GET) {
@@ -762,7 +808,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = tools_hook;
-    _ = calc;
+    _ = decisions;
 }
 
 const feed_cap: usize = 12 * 1024;
