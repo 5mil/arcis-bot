@@ -60,12 +60,19 @@ pub fn record(bot: *botd.Bot, a: Allocator, in: RecordIn) !dl.Decision {
     var entry = in.entry_price;
     var data_used: std.ArrayList([]const u8) = .empty;
     try data_used.appendSlice(a, in.data_used);
+    var ev: std.ArrayList(dl.EvidenceRef) = .empty;
+    try ev.appendSlice(a, in.evidence);
     if (!(entry > 0)) {
         if (dl.latestClose(bars(bot, a, symbol))) |b| {
             entry = b.c;
-            try data_used.append(a, try std.fmt.allocPrint(a, "cache:{s}@{d}", .{ symbol, b.t }));
+            // goj30 4/6: the entry price is itself evidence (id after any caller-supplied items)
+            const id = try std.fmt.allocPrint(a, "e{d}", .{ev.items.len + 1});
+            var pb: [32]u8 = undefined;
+            try ev.append(a, .{ .id = id, .kind = "close", .source = "price-cache", .symbol = symbol, .ts = b.t, .value = b.c, .summary = try std.fmt.allocPrint(a, "{s} hourly close {s} at t={d} (entry price)", .{ symbol, dl.fmtPrice(&pb, b.c), b.t }) });
+            try data_used.append(a, id);
         }
     }
+    for (in.evidence) |e| try data_used.append(a, e.id);
     const d: dl.Decision = .{
         .id = try bot.newId(a, "d"),
         .ts = now,
@@ -75,7 +82,7 @@ pub fn record(bot: *botd.Bot, a: Allocator, in: RecordIn) !dl.Decision {
         .rating = rating,
         .entry_price = entry,
         .data_used = data_used.items,
-        .evidence = in.evidence,
+        .evidence = ev.items,
         .status = if (entry > 0) "open" else "no_price",
         .marks = try dl.newMarks(a, now),
     };

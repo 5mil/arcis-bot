@@ -42,6 +42,9 @@ pub const calc = @import("calc");
 pub const decisions = @import("decisions_hook.zig");
 /// goj30 (t361u): risk-review gate (the paper tick enforces it; POST /risk/check runs it on given numbers).
 pub const risk = @import("risk_review");
+/// goj30 (t361u): evidence ids on trading answers ([eN] citations + Sources list).
+pub const trading = @import("trading_ctx.zig");
+pub const evidence = @import("evidence");
 
 pub const Fact = struct { id: []const u8, t: i64, text: []const u8 };
 pub const Routine = struct {
@@ -272,7 +275,15 @@ pub const Bot = struct {
     }
 
     // ---------------- chat ----------------
-    pub const ChatOut = struct { reply: []const u8, memory: []const []const u8, session: []const u8, answered_by: []const u8 = "primary" };
+    pub const ChatOut = struct {
+        reply: []const u8,
+        memory: []const []const u8,
+        session: []const u8,
+        answered_by: []const u8 = "primary",
+        /// goj30: evidence items cited in a trading answer, and cited ids that were never registered
+        evidence: []const evidence.Item = &.{},
+        unknown_citations: []const []const u8 = &.{},
+    };
 
     pub fn chat(self: *Bot, a: Allocator, session_in: []const u8, message: []const u8) !ChatOut {
         return self.chatOpts(a, session_in, message, true);
@@ -312,6 +323,8 @@ pub const Bot = struct {
         }
         try calc.hintInto(a, &sys.writer, message); // goj30: computed values for any arithmetic in the message
         if (use_memory) try decisions.lessonsInto(self, a, &sys.writer, message); // goj30: past settled lessons
+        const ev = try trading.forMessage(self, a, message); // goj30: desk/price evidence with ids
+        if (ev) |*s| try trading.promptInto(s, &sys.writer);
         var msgs: std.ArrayList(Msg) = .empty;
         try msgs.append(a, .{ .role = "system", .content = sys.written() });
         const keep = 16;
@@ -327,7 +340,8 @@ pub const Bot = struct {
             // not saved to the session: it would only pollute the next model context
             return .{ .reply = try self.libraryReply(a, message, rel, use_memory, e), .memory = if (use_memory) ids.items else &.{}, .session = session, .answered_by = "library" };
         };
-        const reply = routed.content;
+        const fin: ?trading.Finished = if (ev) |*s| try trading.finish(a, s, routed.content) else null;
+        const reply = if (fin) |f| f.text else routed.content;
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -337,7 +351,7 @@ pub const Bot = struct {
         try nh.append(a, .{ .role = "user", .content = message });
         try nh.append(a, .{ .role = "assistant", .content = reply });
         try self.saveJson(a, spath, nh.items);
-        return .{ .reply = reply, .memory = ids.items, .session = session, .answered_by = routed.by };
+        return .{ .reply = reply, .memory = ids.items, .session = session, .answered_by = routed.by, .evidence = if (fin) |f| f.cited else &.{}, .unknown_citations = if (fin) |f| f.unknown else &.{} };
     }
 
     /// Append one user/assistant turn to a session file (under the hearth lock).
@@ -355,9 +369,16 @@ pub const Bot = struct {
     pub fn runRoutine(self: *Bot, a: Allocator, r: Routine) !void {
         const now = self.nowMs();
         var prompt: []const u8 = r.prompt;
+        // goj30: {desk} becomes evidence items with ids; the result gets a Sources list.
+        var desk_ev: ?evidence.Store = null;
         if (std.mem.indexOf(u8, prompt, "{desk}") != null) {
-            const obs = self.deskText(a);
-            prompt = try std.mem.replaceOwned(u8, a, prompt, "{desk}", obs);
+            const s = try trading.deskStore(self, a);
+            var dw: Io.Writer.Allocating = .init(a);
+            if (s.items.items.len > 0) {
+                try trading.promptInto(&s, &dw.writer);
+                desk_ev = s;
+            } else try dw.writer.writeAll(self.deskText(a));
+            prompt = try std.mem.replaceOwned(u8, a, prompt, "{desk}", dw.written());
         }
         // handoff-ops: `{feed:NAME}` -> hearth feeds/NAME.txt (written by arcis-ops-feeds.timer; read-only snapshots).
         prompt = try self.expandFeeds(a, prompt);
@@ -365,10 +386,11 @@ pub const Bot = struct {
             .{ .role = "system", .content = "You are Arcis running a scheduled local routine. Reply with the result only." },
             .{ .role = "user", .content = prompt },
         };
-        const reply = self.engineChat(a, &msgs) catch |e| {
+        const reply0 = self.engineChat(a, &msgs) catch |e| {
             try self.inboxPut(a, r.id, "error", @errorName(e), null, 0);
             return;
         };
+        const reply = if (desk_ev) |*s| (try trading.finish(a, s, reply0)).text else reply0;
         if (r.write) {
             // Write actions never run unattended: park them behind a one-time, 5-minute confirm.
             const token = try self.newId(a, "c");
@@ -832,6 +854,7 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = tools_hook;
     _ = decisions;
+    _ = trading;
 }
 
 const feed_cap: usize = 12 * 1024;

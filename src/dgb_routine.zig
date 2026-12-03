@@ -13,6 +13,8 @@ const live = @import("live_feed");
 const dlog = @import("decision_log");
 /// goj30: every tick's trades pass the risk review (caps in hearth risk.json) before they are committed.
 const risk = @import("risk_review");
+/// goj30: evidence ids for the feed data behind every observation line and decision record.
+const evidence = @import("evidence");
 
 pub const Routine = struct {
     desk: desk_mod.Desk,
@@ -22,6 +24,8 @@ pub const Routine = struct {
     hearth: std.Io.Dir,
     /// goj30: vetoes from the last runOnce (shown in the observation)
     vetoes: []const desk_mod.Desk.Veto = &.{},
+    /// goj30: evidence for the current tick's feed data (e1 DGB close, e2-e4 BTC/LTC/SOL, e5 feed status)
+    ev: ?evidence.Store = null,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, hearth: std.Io.Dir) !Routine {
         return .{
@@ -46,12 +50,17 @@ pub const Routine = struct {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        defer {
+            self.vetoes = &.{};
+            self.ev = null;
+        }
         const caps = self.loadCaps(a);
         const vetoes = self.desk.tickReviewed(a, now_ms, self.feed.feed(), ls.sink(), caps) catch |err| {
             try self.writeFail(now_ms, err);
             return;
         };
         self.vetoes = vetoes;
+        self.ev = try feedEvidence(a, now_ms, self.feed.source, self.feed.stale, self.feed.hourly, self.feed.spot);
         self.writeVetoes(a, now_ms, vetoes) catch |e| std.debug.print("risk log: {s}\n", .{@errorName(e)});
         try self.writeObservation(now_ms, &ls);
     }
@@ -88,6 +97,8 @@ pub const Routine = struct {
                 .entry_price = px,
                 .status = "veto",
                 .veto_reason = v.verdict.reason,
+                .evidence = if (self.ev) |*s| s.items.items else &.{},
+                .data_used = if (self.ev) |*s| try s.ids() else &.{},
             };
             try self.hearth.writeFile(self.io, .{ .sub_path = try std.fmt.allocPrint(a, "decisions/outbox/{d}-{s}-veto.json", .{ now_ms, led }), .data = try std.json.Stringify.valueAlloc(a, rec, .{}) });
         }
@@ -106,14 +117,18 @@ pub const Routine = struct {
             if (self.desk.ledgers[@intFromEnum(n)]) |led| {
                 const mode = if (led.halted) "HALTED" else @tagName(led.mode);
                 if (self.desk.report(n, px)) |r| {
-                    try w.print("  {s} score={d:.0} usd={d:.2} mode={s} fills={d} lots={d}\n", .{
+                    try w.print("  {s} score={d:.0} usd={d:.2} mode={s} fills={d} lots={d}", .{
                         @tagName(n), r.dgb_score, r.usd_total, mode, led.fills, led.grid.inv_len,
                     });
+                    // goj30: the data each ledger line rests on (S1: DGB + feed; S5 also the BTC/LTC/SOL basket)
+                    if (self.ev != null) try w.writeAll(if (n == .S1) " [e1,e5]" else " [e1,e2,e3,e4,e5]");
+                    try w.writeAll("\n");
                 }
             } else {
                 try w.print("  {s} (not yet created)\n", .{@tagName(n)});
             }
         }
+        if (self.ev) |*s| for (s.items.items) |it| try w.print("  evidence [{s}] {s}\n", .{ it.id, it.summary });
         // goj30: risk review verdicts (lines start with two spaces + "risk", so existing parsers ignore them)
         for (self.vetoes) |v| try w.print("  risk {s} VETO rule={s}: {s}\n", .{ @tagName(v.ledger), v.verdict.rule, v.verdict.reason });
         // last few events
@@ -139,6 +154,10 @@ pub const Routine = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const recs = try callsFromEvents(a, now_ms, ls.list.items, px.dgb, self.feed.source);
+        if (self.ev) |*s| for (recs) |*r| {
+            r.evidence = s.items.items;
+            r.data_used = try s.ids();
+        };
         if (recs.len == 0) return;
         try self.hearth.createDirPath(self.io, "decisions/outbox");
         for (recs) |r| {
@@ -157,8 +176,32 @@ pub const Routine = struct {
     }
 };
 
+/// goj30: evidence items for one tick's feed data.
+pub fn feedEvidence(a: std.mem.Allocator, now_ms: i64, source: []const u8, stale: bool, hourly: []const dgb.Bar, spot: [3]f64) !evidence.Store {
+    var s = evidence.Store.init(a);
+    const last: dgb.Bar = if (hourly.len > 0) hourly[hourly.len - 1] else .{ .t = 0, .o = 0, .h = 0, .l = 0, .c = 0 };
+    const src = try std.fmt.allocPrint(a, "feed:{s}", .{source});
+    _ = try s.add("close", src, "DGB", last.t, last.c, try std.fmt.allocPrint(a, "DGB hourly close {d} at t={d} source={s}", .{ last.c, last.t, source }));
+    const syms = [_][]const u8{ "BTC", "LTC", "SOL" };
+    for (syms, 0..) |sym, i| {
+        _ = try s.add("spot", src, sym, now_ms, spot[i], try std.fmt.allocPrint(a, "{s} spot {d} source={s}", .{ sym, spot[i], source }));
+    }
+    _ = try s.add("feed", src, "", now_ms, @floatFromInt(hourly.len), try std.fmt.allocPrint(a, "feed status source={s} stale={s} bars={d}", .{ source, if (stale) "true" else "false", hourly.len }));
+    return s;
+}
+
+test "feed evidence ids e1..e5" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bars = [_]dgb.Bar{.{ .t = 5, .o = 1, .h = 1, .l = 1, .c = 0.0025 }};
+    const s = try feedEvidence(arena.allocator(), 10, "cryptocom", false, &bars, .{ 59000, 44, 70 });
+    try std.testing.expectEqual(@as(usize, 5), s.items.items.len);
+    try std.testing.expectEqualStrings("DGB hourly close 0.0025 at t=5 source=cryptocom", s.items.items[0].summary);
+    try std.testing.expectEqualStrings("e5", s.items.items[4].id);
+}
+
 /// Group one tick's trade events by ledger into decision records (rating from net BUY/SELL count).
-pub fn callsFromEvents(a: std.mem.Allocator, now_ms: i64, evs: []const dgb.Event, dgb_px: f64, source: []const u8) ![]const dlog.Decision {
+pub fn callsFromEvents(a: std.mem.Allocator, now_ms: i64, evs: []const dgb.Event, dgb_px: f64, source: []const u8) ![]dlog.Decision {
     var out: std.ArrayList(dlog.Decision) = .empty;
     inline for (.{ "S1", "S5" }) |led| {
         var buys: usize = 0;

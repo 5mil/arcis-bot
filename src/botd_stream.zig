@@ -87,6 +87,8 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
     }
     try botd.calc.hintInto(a, &sys.writer, in.message); // goj30: computed values for arithmetic in the message
     if (in.memory) try botd.decisions.lessonsInto(bot, a, &sys.writer, in.message); // goj30: past settled lessons
+    const ev = try botd.trading.forMessage(bot, a, in.message); // goj30: desk/price evidence with ids
+    if (ev) |*s| try botd.trading.promptInto(s, &sys.writer);
     var msgs: std.ArrayList(botd.Msg) = .empty;
     try msgs.append(a, .{ .role = "system", .content = sys.written() });
     const start = if (hist.len > stream_history) hist.len - stream_history else 0;
@@ -122,7 +124,17 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
         }
     };
 
-    const text = reply.written();
+    var text: []const u8 = reply.written();
+    // goj30: Sources list for cited evidence, sent as one more content chunk.
+    var cited: []const botd.evidence.Item = &.{};
+    var unknown: []const []const u8 = &.{};
+    if (ev) |*s| if (text.len > 0) {
+        const f = try botd.trading.finish(a, s, text);
+        if (f.text.len > text.len) try sse(&bw, try std.json.Stringify.valueAlloc(a, .{ .choices = .{.{ .index = 0, .delta = .{ .content = f.text[text.len..] } }} }, .{}));
+        text = f.text;
+        cited = f.cited;
+        unknown = f.unknown;
+    };
     if (text.len > 0) {
         bot.mu.lockUncancelable(bot.io);
         defer bot.mu.unlock(bot.io);
@@ -133,7 +145,7 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
         try nh.append(a, .{ .role = "assistant", .content = text });
         try bot.saveJson(a, spath, nh.items);
     }
-    const fin = try std.json.Stringify.valueAlloc(a, .{ .arcis_done = true, .reply = text, .memory = ids.items, .session = session, .fallback = used_fallback }, .{});
+    const fin = try std.json.Stringify.valueAlloc(a, .{ .arcis_done = true, .reply = text, .memory = ids.items, .session = session, .fallback = used_fallback, .evidence = cited, .unknown_citations = unknown }, .{});
     try sse(&bw, fin);
     try sse(&bw, "[DONE]");
     try bw.end();
