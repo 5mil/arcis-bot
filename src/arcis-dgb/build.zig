@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
 
     // Parity tests vs the Python desk (fixtures in testdata/, regenerate with tools/gen_parity.py)
     const opts = b.addOptions();
-    opts.addOptionPathDirectory("testdata", b.path("testdata"));
+    opts.addOptionPath("testdata", b.path("testdata"));
     const parity = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/parity.zig"),
