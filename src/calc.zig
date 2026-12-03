@@ -68,6 +68,12 @@ const Parser = struct {
                 p.i += 1;
                 v *= try p.unary(d);
             },
+            'o' => {
+                // "15% of 2400": "of" between operands is multiply
+                if (!(p.i + 2 < p.s.len and p.s[p.i + 1] == 'f' and p.s[p.i + 2] == ' ')) return v;
+                p.i += 2;
+                v *= try p.unary(d);
+            },
             '/' => {
                 p.i += 1;
                 const r = try p.unary(d);
@@ -451,6 +457,8 @@ test "calc precedence, associativity, unary, percent" {
     try approx(7.5, try eval("50% * 15", &.{}));
     try approx(1519, try eval("37*41+2", &.{}));
     try approx(12, try eval("3 x 4", &.{}));
+    try approx(360, try eval("15% of 2400", &.{}));
+    try std.testing.expectError(error.Syntax, eval("15 off 2", &.{}));
     try approx(1.5e3, try eval("1.5e3", &.{}));
 }
 
