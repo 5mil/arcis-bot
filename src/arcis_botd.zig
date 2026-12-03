@@ -45,6 +45,8 @@ pub const risk = @import("risk_review");
 /// goj30 (t361u): evidence ids on trading answers ([eN] citations + Sources list).
 pub const trading = @import("trading_ctx.zig");
 pub const evidence = @import("evidence");
+/// goj30 (t361u): plan-then-approve for multi-step state changes (reuses confirm/<token>.json).
+pub const plan_gate = @import("plan_gate.zig");
 
 pub const Fact = struct { id: []const u8, t: i64, text: []const u8 };
 pub const Routine = struct {
@@ -57,7 +59,15 @@ pub const Routine = struct {
 };
 pub const RState = struct { id: []const u8, last: i64 };
 pub const Msg = struct { role: []const u8, content: []const u8 };
-pub const Pending = struct { token: []const u8, routine: []const u8, t: i64, expires: i64, text: []const u8 };
+pub const Pending = struct {
+    token: []const u8,
+    routine: []const u8,
+    t: i64,
+    expires: i64,
+    text: []const u8,
+    /// goj30: a plan's steps (empty = the classic single "append text to memory" write)
+    steps: []const plan_gate.Step = &.{},
+};
 
 pub const confirm_ttl_ms: i64 = 5 * 60 * 1000;
 const max_file: usize = 16 << 20;
@@ -299,6 +309,11 @@ pub const Bot = struct {
             try self.appendTurn(a, spath, message, ans);
             return .{ .reply = ans, .memory = &.{}, .session = session, .answered_by = "calculator" };
         }
+        // goj30: "/plan ..." parks a numbered plan behind a confirm (owner only); nothing runs until approved.
+        if (try planCommand(self, a, message, use_memory)) |ans| {
+            if (use_memory) try self.appendTurn(a, spath, message, ans);
+            return .{ .reply = ans, .memory = &.{}, .session = session, .answered_by = "plan-gate" };
+        }
         // goj30: "/call SYMBOL RATING thesis" records a paper call in the decision log (owner only, no model).
         if (try decisions.callCommand(self, a, message, "chat")) |ans| {
             const txt = if (use_memory) ans else "Recording paper calls is owner-only.";
@@ -466,8 +481,70 @@ pub const Bot = struct {
         self.dir.deleteFile(self.io, path) catch {}; // one-time
         const p = try std.json.parseFromSliceLeaky(Pending, a, raw, .{ .ignore_unknown_fields = true });
         if (self.nowMs() > p.expires) return "expired";
+        if (p.steps.len > 0) return self.runPlanLocked(a, p);
         _ = try self.memAdd(a, p.text);
         return "applied";
+    }
+
+    /// goj30: park a validated plan behind a one-time 5-minute confirm and show it in the inbox. Runs nothing.
+    pub fn proposePlan(self: *Bot, a: Allocator, steps: []const plan_gate.Step) !Pending {
+        try plan_gate.validate(steps);
+        const now = self.nowMs();
+        const token = try self.newId(a, "c");
+        const p: Pending = .{ .token = token, .routine = "plan", .t = now, .expires = now + confirm_ttl_ms, .text = try plan_gate.describe(a, steps), .steps = steps };
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.saveJson(a, try std.fmt.allocPrint(a, "confirm/{s}.json", .{token}), p);
+        try self.inboxPutLocked(a, "plan", "confirm", p.text, token, p.expires);
+        return p;
+    }
+
+    /// goj30: deny a parked confirm (plan or write): it is deleted and nothing runs.
+    pub fn deny(self: *Bot, a: Allocator, token_in: []const u8) ![]const u8 {
+        const token = try sanitize(a, token_in);
+        const path = try std.fmt.allocPrint(a, "confirm/{s}.json", .{token});
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.dir.deleteFile(self.io, path) catch |e| switch (e) {
+            error.FileNotFound => return "unknown_or_used",
+            else => return e,
+        };
+        return "denied";
+    }
+
+    /// Run exactly the approved steps, in order (caller holds the lock). Results go to the inbox.
+    fn runPlanLocked(self: *Bot, a: Allocator, p: Pending) ![]const u8 {
+        try plan_gate.validate(p.steps);
+        var w: Io.Writer.Allocating = .init(a);
+        try w.writer.print("Plan {s} ran:", .{p.token});
+        for (p.steps, 1..) |s, i| {
+            const res: []const u8 = blk: {
+                if (std.mem.eql(u8, s.op, "memory.add")) {
+                    const f = self.memAdd(a, s.text) catch |e| break :blk @errorName(e);
+                    break :blk try std.fmt.allocPrint(a, "remembered as {s}", .{f.id});
+                }
+                if (std.mem.eql(u8, s.op, "memory.delete")) {
+                    break :blk if (self.memDelete(a, s.id) catch false) "forgotten" else "no such memory";
+                }
+                const on = std.mem.eql(u8, s.op, "routine.enable");
+                break :blk if (self.setRoutineEnabled(a, s.id, on) catch false) (if (on) "enabled" else "disabled") else "no such routine";
+            };
+            try w.writer.print("\n{d}. {s} {s}: {s}", .{ i, s.op, if (s.id.len > 0) s.id else "", res });
+        }
+        try self.inboxPutLocked(a, "plan", "result", w.written(), null, 0);
+        return "applied";
+    }
+
+    fn setRoutineEnabled(self: *Bot, a: Allocator, id: []const u8, on: bool) !bool {
+        const rs = try self.loadSlice(Routine, a, "routines.json");
+        var hit = false;
+        const out = try a.dupe(Routine, rs);
+        for (out) |*r| if (std.mem.eql(u8, r.id, id)) {
+            r.enabled = on;
+            hit = true;
+        };
+        if (hit) try self.saveJson(a, "routines.json", out);
+        return hit;
     }
 
     pub fn tick(self: *Bot, a: Allocator) !void {
@@ -505,6 +582,15 @@ pub const Bot = struct {
         try self.saveJson(a, "routine_state.json", out.items);
     }
 };
+
+/// goj30: "/plan ..." chat turn -> reply text (null when the message is not a /plan command).
+pub fn planCommand(bot: *Bot, a: Allocator, message: []const u8, owner: bool) !?[]const u8 {
+    const steps = plan_gate.parseCommand(a, message) catch return plan_gate.usage;
+    const st = steps orelse return null;
+    if (!owner) return "Plans that change state are owner-only.";
+    const p = bot.proposePlan(a, st) catch |e| return try std.fmt.allocPrint(a, "Plan rejected: {s}. {s}", .{ @errorName(e), plan_gate.usage });
+    return try std.fmt.allocPrint(a, "{s}\n\nNothing has run. Approve it from the inbox within 5 minutes (confirm token {s}), or deny it.", .{ p.text, p.token });
+}
 
 /// Keep ids/paths to [A-Za-z0-9_-] so no request can escape the hearth.
 pub fn sanitize(a: Allocator, s: []const u8) ![]const u8 {
@@ -684,6 +770,18 @@ fn handle(bot: *Bot, a: Allocator, req: *std.http.Server.Request) !void {
         const res = tools_hook.confirm(bot.io, a, bot.cfg.tools, tok) catch return respondJson(req, a, .bad_gateway, .{ .@"error" = "tools_unreachable" });
         return respondJson(req, a, if (std.mem.eql(u8, res, "applied")) .ok else .gone, .{ .result = res });
     }
+    // goj30: plan-then-approve. POST /plan {steps:[{op,text|id}]} parks the plan; DELETE /confirm/<token> denies.
+    if (method == .POST and std.mem.eql(u8, path, "/plan")) {
+        const In = struct { steps: []const plan_gate.Step };
+        const in = std.json.parseFromSliceLeaky(In, a, body, .{ .ignore_unknown_fields = true }) catch
+            return respondJson(req, a, .bad_request, .{ .@"error" = "bad_json" });
+        const p = bot.proposePlan(a, in.steps) catch |e| return respondJson(req, a, .bad_request, .{ .@"error" = @errorName(e) });
+        return respondJson(req, a, .ok, .{ .token = p.token, .plan = p.text, .expires = p.expires, .steps = p.steps });
+    }
+    if (std.mem.startsWith(u8, path, "/confirm/") and method == .DELETE and !tools_hook.isToolsToken(path["/confirm/".len..])) {
+        const res = bot.deny(a, path["/confirm/".len..]) catch return respondJson(req, a, .bad_request, .{ .@"error" = "bad_token" });
+        return respondJson(req, a, if (std.mem.eql(u8, res, "denied")) .ok else .gone, .{ .result = res });
+    }
     if (std.mem.startsWith(u8, path, "/confirm/") and method == .POST) {
         const res = bot.confirm(a, path["/confirm/".len..]) catch return respondJson(req, a, .bad_request, .{ .@"error" = "bad_token" });
         return respondJson(req, a, if (std.mem.eql(u8, res, "applied")) .ok else .gone, .{ .result = res });
@@ -855,6 +953,53 @@ test {
     _ = tools_hook;
     _ = decisions;
     _ = trading;
+    _ = plan_gate;
+}
+
+test "plan-then-approve: approve runs exactly the plan once; deny and expiry run nothing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "inbox", "confirm", "sessions" }) |p| try tmp.dir.createDirPath(io, p);
+    var bot: Bot = .{ .gpa = std.testing.allocator, .io = io, .cfg = .{}, .dir = tmp.dir };
+    try tmp.dir.writeFile(io, .{ .sub_path = "routines.json", .data = "[{\"id\":\"r1\",\"prompt\":\"x\",\"enabled\":true}]" });
+    const keep = try bot.memAdd(a, "keep me");
+    const gone = try bot.memAdd(a, "forget me");
+
+    const p = try bot.proposePlan(a, &.{ .{ .op = "memory.add", .text = "planned fact" }, .{ .op = "memory.delete", .id = gone.id }, .{ .op = "routine.disable", .id = "r1" } });
+    // nothing ran yet
+    try std.testing.expectEqual(@as(usize, 2), bot.loadOr(Fact, a, "memory.json").len);
+    try std.testing.expect(bot.loadOr(Routine, a, "routines.json")[0].enabled);
+    // approve: exactly the 3 steps, once
+    try std.testing.expectEqualStrings("applied", try bot.confirm(a, p.token));
+    const facts = bot.loadOr(Fact, a, "memory.json");
+    try std.testing.expectEqual(@as(usize, 2), facts.len);
+    try std.testing.expectEqualStrings(keep.id, facts[0].id);
+    try std.testing.expectEqualStrings("planned fact", facts[1].text);
+    try std.testing.expect(!bot.loadOr(Routine, a, "routines.json")[0].enabled);
+    try std.testing.expectEqualStrings("unknown_or_used", try bot.confirm(a, p.token));
+
+    // deny: nothing runs
+    const p2 = try bot.proposePlan(a, &.{.{ .op = "memory.add", .text = "should never land" }});
+    try std.testing.expectEqualStrings("denied", try bot.deny(a, p2.token));
+    try std.testing.expectEqualStrings("unknown_or_used", try bot.confirm(a, p2.token));
+    try std.testing.expectEqual(@as(usize, 2), bot.loadOr(Fact, a, "memory.json").len);
+
+    // expired: nothing runs
+    const p3 = try bot.proposePlan(a, &.{.{ .op = "memory.add", .text = "late" }});
+    var old = p3;
+    old.expires = 1;
+    try bot.saveJson(a, try std.fmt.allocPrint(a, "confirm/{s}.json", .{p3.token}), old);
+    try std.testing.expectEqualStrings("expired", try bot.confirm(a, p3.token));
+    try std.testing.expectEqual(@as(usize, 2), bot.loadOr(Fact, a, "memory.json").len);
+
+    // invalid plans are refused before anything is parked
+    try std.testing.expectError(error.UnknownStep, bot.proposePlan(a, &.{.{ .op = "wallet.send", .id = "x" }}));
+    // /plan from a member is refused
+    try std.testing.expectEqualStrings("Plans that change state are owner-only.", (try planCommand(&bot, a, "/plan remember x", false)).?);
 }
 
 const feed_cap: usize = 12 * 1024;

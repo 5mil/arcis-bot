@@ -62,6 +62,12 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
         try oneShot(req, a, session, ans, "calculator");
         return true;
     }
+    // goj30: "/plan ..." parks a plan behind a confirm (owner only), same as POST /chat.
+    if (try botd.planCommand(bot, a, in.message, in.memory)) |ans| {
+        if (in.memory) try bot.appendTurn(a, spath, in.message, ans);
+        try oneShot(req, a, session, ans, "plan-gate");
+        return true;
+    }
     // goj30: "/call ..." records a paper call (owner only), same as POST /chat.
     if (try botd.decisions.callCommand(bot, a, in.message, "chat")) |ans0| {
         const ans = if (in.memory) ans0 else "Recording paper calls is owner-only.";
