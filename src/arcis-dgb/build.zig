@@ -24,7 +24,10 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    run_cmd.addPassthruArgs();
+    // Zig 0.18-dev has addPassthruArgs; Zig 0.16 (VPS toolchain) uses b.args.
+    if (comptime @hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run_cmd.addPassthruArgs();
+    } else if (b.args) |a| run_cmd.addArgs(a);
     b.step("run", "Run the replay CLI").dependOn(&run_cmd.step);
 
     // Unit tests (in-module)
@@ -33,7 +36,7 @@ pub fn build(b: *std.Build) void {
 
     // Parity tests vs the Python desk (fixtures in testdata/, regenerate with tools/gen_parity.py)
     const opts = b.addOptions();
-    opts.addOptionPathDirectory("testdata", b.path("testdata"));
+    opts.addOptionPath("testdata", b.path("testdata"));
     const parity = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/parity.zig"),
