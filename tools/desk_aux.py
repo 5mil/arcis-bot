@@ -319,6 +319,9 @@ def align_and_export(conn: sqlite3.Connection) -> dict[str, Any]:
                 idx["SOL"][t]["c"],
             ]
         )
+    # Always oldest-first so latest.json cannot flip if another writer (dgb-routine) or a
+    # seed file arrives newest-first. common is already sorted; this is the export contract.
+    hourly.sort(key=lambda r: int(r[0]))
 
     def daily_from(closes: list[tuple[int, float]]) -> list[list[float]]:
         if not closes:

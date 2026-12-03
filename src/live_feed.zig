@@ -353,9 +353,36 @@ fn parseCrypto(gpa: std.mem.Allocator, raw: []const u8, now_ms: i64) ![]dgb.Bar 
             .c = try numF(o.get("c").?),
         });
     }
-    // Crypto.com returns newest first; reverse to oldest first
-    std.mem.reverse(dgb.Bar, list.items);
+    // Order is not trusted (Crypto.com has returned both newest-first and oldest-first); always sort by time.
+    sortBars(list.items);
     return list.toOwnedSlice(gpa);
+}
+
+/// Oldest first. Stable enough for duplicate timestamps (both copies kept).
+fn sortBars(bars: []dgb.Bar) void {
+    const less = struct {
+        fn lt(_: void, a: dgb.Bar, b: dgb.Bar) bool {
+            return a.t < b.t;
+        }
+    }.lt;
+    std.mem.sort(dgb.Bar, bars, {}, less);
+}
+
+/// Keep hourly bars and their aligned major-coin closes in the same (oldest-first) order.
+fn sortHourlyWithSpots(hourly: []dgb.Bar, spots: [][3]f64) void {
+    var i: usize = 1;
+    while (i < hourly.len) : (i += 1) {
+        const hb = hourly[i];
+        const sb = spots[i];
+        var j = i;
+        while (j > 0 and hourly[j - 1].t > hb.t) {
+            hourly[j] = hourly[j - 1];
+            spots[j] = spots[j - 1];
+            j -= 1;
+        }
+        hourly[j] = hb;
+        spots[j] = sb;
+    }
 }
 
 fn numF(v: std.json.Value) !f64 {
@@ -427,6 +454,8 @@ fn parseCache(gpa: std.mem.Allocator, bytes: []const u8) !ParsedCache {
         hourly[i] = .{ .t = @intFromFloat(x[0]), .o = x[1], .h = x[2], .l = x[3], .c = x[4] };
         spot[i] = .{ x[5], x[6], x[7] };
     }
+    // Either cache writer may have left bars newest-first; normalize so the last bar is the latest close.
+    sortHourlyWithSpots(hourly, spot);
     const last = if (r.spot[0] != 0 or r.spot[1] != 0 or r.spot[2] != 0) r.spot else spot[spot.len - 1];
     return .{
         .hourly = hourly,
@@ -520,4 +549,64 @@ test "cache json roundtrip" {
     try std.testing.expectEqual(set.hourly[1].c, set2.hourly[1].c);
     try std.testing.expectEqual(set.spot_close[1][2], set2.spot_close[1][2]);
     try std.testing.expectEqual(set.daily_dgb[0].c, set2.daily_dgb[0].c);
+}
+
+fn expectTimes(bars: []const dgb.Bar, want: []const i64) !void {
+    try std.testing.expectEqual(want.len, bars.len);
+    for (bars, want) |b, t| try std.testing.expectEqual(t, b.t);
+}
+
+test "parseCrypto sorts oldest-first, newest-first, and mixed or duplicate timestamps" {
+    const gpa = std.testing.allocator;
+    const now: i64 = 20_000_000;
+    const open_t: i64 = now; // t + hour_ms > now, must be dropped
+
+    // oldest-first input
+    const oldest = "{\"result\":{\"data\":[{\"t\":1000,\"o\":\"1\",\"h\":\"1\",\"l\":\"1\",\"c\":\"1.0\"},{\"t\":4600000,\"o\":\"2\",\"h\":\"2\",\"l\":\"2\",\"c\":\"2.0\"}]}}";
+    const a = try parseCrypto(gpa, oldest, now);
+    defer gpa.free(a);
+    try expectTimes(a, &.{ 1000, 4600000 });
+    try std.testing.expectEqual(@as(f64, 1.0), a[0].c);
+    try std.testing.expectEqual(@as(f64, 2.0), a[1].c);
+
+    // newest-first input (the historical Crypto.com order)
+    const newest = "{\"result\":{\"data\":[{\"t\":4600000,\"o\":\"2\",\"h\":\"2\",\"l\":\"2\",\"c\":\"2.0\"},{\"t\":1000,\"o\":\"1\",\"h\":\"1\",\"l\":\"1\",\"c\":\"1.0\"}]}}";
+    const b = try parseCrypto(gpa, newest, now);
+    defer gpa.free(b);
+    try expectTimes(b, &.{ 1000, 4600000 });
+    try std.testing.expectEqual(@as(f64, 1.0), b[0].c);
+
+    // mixed order, a duplicate timestamp, and an unclosed bar
+    var mixed_buf: [512]u8 = undefined;
+    const mixed = try std.fmt.bufPrint(&mixed_buf,
+        "{{\"result\":{{\"data\":[{{\"t\":4600000,\"o\":\"3\",\"h\":\"3\",\"l\":\"3\",\"c\":\"3.0\"}},{{\"t\":1000,\"o\":\"1\",\"h\":\"1\",\"l\":\"1\",\"c\":\"1.0\"}},{{\"t\":1000,\"o\":\"1.1\",\"h\":\"1.1\",\"l\":\"1.1\",\"c\":\"1.1\"}},{{\"t\":2800000,\"o\":\"2\",\"h\":\"2\",\"l\":\"2\",\"c\":\"2.0\"}},{{\"t\":{d},\"o\":\"9\",\"h\":\"9\",\"l\":\"9\",\"c\":\"9.0\"}}]}}}}",
+        .{open_t},
+    );
+    const c = try parseCrypto(gpa, mixed, now);
+    defer gpa.free(c);
+    try std.testing.expectEqual(@as(usize, 4), c.len);
+    try std.testing.expectEqual(@as(i64, 1000), c[0].t);
+    try std.testing.expectEqual(@as(i64, 1000), c[1].t);
+    try std.testing.expectEqual(@as(i64, 2800000), c[2].t);
+    try std.testing.expectEqual(@as(i64, 4600000), c[3].t);
+    // both copies of t=1000 kept
+    const closes = [_]f64{ c[0].c, c[1].c };
+    try std.testing.expect((closes[0] == 1.0 and closes[1] == 1.1) or (closes[0] == 1.1 and closes[1] == 1.0));
+    for (c) |bar| try std.testing.expect(bar.t != open_t);
+}
+
+test "parseCache reorders a newest-first file and keeps spots aligned with bars" {
+    const gpa = std.testing.allocator;
+    // newest bar first: t=4600000 close 1.8 btc=11; older bar t=1000 close 1.5 btc=10
+    const raw = "{\"source\":\"cryptocom\",\"saved_at\":1,\"hourly\":[[4600000,1.5,2,1,1.8,11,3.1,4.1],[1000,1,2,0.5,1.5,10,3,4]],\"daily\":{\"DGB\":[[0,1.5]],\"BTC\":[[0,10]],\"LTC\":[[0,3]],\"SOL\":[[0,4]]},\"spot\":[11,3.1,4.1]}";
+    var set = try parseCache(gpa, raw);
+    defer set.deinit(gpa);
+    try std.testing.expectEqual(@as(i64, 1000), set.hourly[0].t);
+    try std.testing.expectEqual(@as(i64, 4600000), set.hourly[1].t);
+    try std.testing.expectEqual(@as(f64, 1.5), set.hourly[0].c);
+    try std.testing.expectEqual(@as(f64, 1.8), set.hourly[1].c);
+    try std.testing.expectEqual(@as(f64, 10), set.spot_close[0][0]);
+    try std.testing.expectEqual(@as(f64, 11), set.spot_close[1][0]);
+    // last bar is the latest close
+    try std.testing.expectEqual(@as(f64, 1.8), set.hourly[set.hourly.len - 1].c);
 }

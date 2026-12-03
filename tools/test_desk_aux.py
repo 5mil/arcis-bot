@@ -75,6 +75,8 @@ class FeedCacheTests(unittest.TestCase):
         self.assertTrue((da.CACHE_DIR / "history.json").is_file())
         latest = json.loads((da.CACHE_DIR / "latest.json").read_text())
         self.assertEqual(len(latest["hourly"][0]), 8)
+        ts = [int(r[0]) for r in latest["hourly"]]
+        self.assertEqual(ts, sorted(ts))
         self.assertIn("DGB", latest["daily"])
         hist = json.loads((da.CACHE_DIR / "history.json").read_text())
         self.assertEqual(len(hist["hourly"]), status["hourly_aligned"])
@@ -104,6 +106,44 @@ class FeedCacheTests(unittest.TestCase):
         ).encode()
         cb = da.parse_cryptocom(crypto, now)
         self.assertEqual([b[0] for b in cb], [1000, 1000 + da.HOUR_MS])
+
+    def test_parse_cryptocom_oldest_mixed_and_duplicates(self) -> None:
+        now = 2_000 + da.HOUR_MS * 5
+        def payload(rows):
+            return json.dumps({"result": {"data": rows}}).encode()
+
+        oldest = payload([
+            {"t": 1000, "o": "1", "h": "1", "l": "1", "c": "1.0"},
+            {"t": 1000 + da.HOUR_MS, "o": "2", "h": "2", "l": "2", "c": "2.0"},
+        ])
+        self.assertEqual([b[0] for b in da.parse_cryptocom(oldest, now)], [1000, 1000 + da.HOUR_MS])
+
+        mixed = payload([
+            {"t": 1000 + 2 * da.HOUR_MS, "o": "3", "h": "3", "l": "3", "c": "3.0"},
+            {"t": 1000, "o": "1", "h": "1", "l": "1", "c": "1.0"},
+            {"t": 1000, "o": "1.1", "h": "1.1", "l": "1.1", "c": "1.1"},
+            {"t": 1000 + da.HOUR_MS, "o": "2", "h": "2", "l": "2", "c": "2.0"},
+            {"t": now, "o": "9", "h": "9", "l": "9", "c": "9.0"},  # unclosed
+        ])
+        bars = da.parse_cryptocom(mixed, now)
+        ts = [b[0] for b in bars]
+        self.assertEqual(ts, [1000, 1000, 1000 + da.HOUR_MS, 1000 + 2 * da.HOUR_MS])
+        self.assertEqual(sorted(b[4] for b in bars if b[0] == 1000), [1.0, 1.1])
+
+    def test_export_hourly_is_oldest_first(self) -> None:
+        # Insert bars out of order (newest first) and confirm latest.json is oldest-first.
+        for t, c, btc in ((1000 + da.HOUR_MS, 2.0, 11.0), (1000, 1.0, 10.0), (1000 + 2 * da.HOUR_MS, 3.0, 12.0)):
+            for sym, close in (("DGB", c), ("BTC", btc), ("LTC", 3.0), ("SOL", 4.0)):
+                da.upsert_bars(self.conn, sym, [(t, close, close, close, close)], "test")
+        status = da.align_and_export(self.conn)
+        latest = json.loads((da.CACHE_DIR / "latest.json").read_text())
+        ts = [int(r[0]) for r in latest["hourly"]]
+        self.assertEqual(ts, sorted(ts))
+        self.assertEqual(ts, [1000, 1000 + da.HOUR_MS, 1000 + 2 * da.HOUR_MS])
+        self.assertEqual(latest["hourly"][-1][4], 3.0)
+        self.assertEqual(status["latest_bar_t"], 1000 + 2 * da.HOUR_MS)
+        hist = json.loads((da.CACHE_DIR / "history.json").read_text())
+        self.assertEqual([int(r[0]) for r in hist["hourly"]], ts)
 
     def test_enqueue_rejects_other_ledgers(self) -> None:
         with self.assertRaises(ValueError):
