@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the Arcis paper price-feed cache hourly
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+Persistent=true
+Unit=arcis-feed-cache.service
+
+[Install]
+WantedBy=timers.target
