@@ -1,0 +1,20 @@
+{"id": "h0", "tier": "easy", "prompt": "what's 2+2"}
+{"id": "h1", "tier": "easy", "prompt": "good night arcis"}
+{"id": "h2", "tier": "easy", "prompt": "Who wrote Pride and Prejudice?"}
+{"id": "h3", "tier": "easy", "prompt": "convert 5 miles to km"}
+{"id": "h4", "tier": "easy", "prompt": "Is the paper desk running?"}
+{"id": "h5", "tier": "easy", "prompt": "remind me what S1 stands for in my desk"}
+{"id": "h6", "tier": "easy", "prompt": "Give me a fun fact about octopuses."}
+{"id": "h7", "tier": "easy", "prompt": "What does HTTP 404 mean?"}
+{"id": "h8", "tier": "easy", "prompt": "Spell 'necessary' backwards."}
+{"id": "h9", "tier": "easy", "prompt": "Suggest a name for a grey cat."}
+{"id": "h10", "tier": "hard", "prompt": "Why does my Zig build fail with 'error: expected type []const u8, found *const [5:0]u8' and how do I fix it?"}
+{"id": "h11", "tier": "hard", "prompt": "Write a bash script that rotates logs older than 7 days and compresses them."}
+{"id": "h12", "tier": "hard", "prompt": "Analyze the risks of running a grid strategy in a trending market and propose safeguards."}
+{"id": "h13", "tier": "hard", "prompt": "How would you architect a local-first sync between a PC and a VPS with conflict resolution?"}
+{"id": "h14", "tier": "hard", "prompt": "If I invest $1000 at 7% compounded monthly, what is it worth after 10 years? Show the calculation."}
+{"id": "h15", "tier": "hard", "prompt": "Explain how transformers use attention, in detail, with the math."}
+{"id": "h16", "tier": "hard", "prompt": "My Python service leaks memory under load. How do I find the leak?"}
+{"id": "h17", "tier": "hard", "prompt": "Compare llama.cpp, vLLM and Ollama for a CPU-only 31 GB server."}
+{"id": "h18", "tier": "hard", "prompt": "Review this function for bugs:\n```python\ndef avg(xs):\n    return sum(xs)/len(xs)\n```"}
+{"id": "h19", "tier": "hard", "prompt": "What are the trade-offs of MoE models versus dense models on CPU?"}

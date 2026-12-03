@@ -1,0 +1,10 @@
+[Unit]
+Description=Arcis hearth PC->VPS sync merge (Track B #11; VPS primary, 3-way merge, result to the PC outbox)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/arcis-kb/bin/arcis-hearth-sync merge
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+IPAddressDeny=any

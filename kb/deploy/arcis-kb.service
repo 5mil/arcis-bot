@@ -1,0 +1,49 @@
+# Track B: arcis-kb, local memory + knowledge service (recall, documents, private KB, memory review).
+# Loopback 127.0.0.1:8160 only. Models: local llama-server (bge-m3 / qwen3-embedding, bge-reranker / qwen3-reranker)
+# and the Arcis engine /v1. No cloud AI, no keys, no wallets. Reads repo files read-only (tracked files, secrets excluded).
+[Unit]
+Description=Arcis KB (memory recall, documents, knowledge base, memory review; loopback 127.0.0.1:8160)
+After=network.target arcis-engine.service arcis-bot.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=arcis-kb
+Group=arcis-kb
+SupplementaryGroups=arcis-kb-rpc
+Environment=KB_DATA=/var/lib/arcis-kb
+Environment=KB_PORT=8160
+ExecStart=/usr/bin/python3 /opt/arcis-kb/bin/arcis_kb.py
+Restart=always
+RestartSec=5
+UMask=0077
+Nice=8
+CPUWeight=40
+MemoryMax=1G
+TasksMax=64
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arcis-kb
+InaccessiblePaths=-/opt/coven/secrets -/opt/coven/data -/etc/arcis-ops -/etc/arcis-hearth -/var/lib/arcis -/var/lib/arcis-sync -/srv/arcispc
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
