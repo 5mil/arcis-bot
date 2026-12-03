@@ -94,7 +94,10 @@ pub fn route(bot: *botd.Bot, a: Allocator, req: *std.http.Server.Request, method
     try botd.calc.hintInto(a, &sys.writer, in.message); // goj30: computed values for arithmetic in the message
     if (in.memory) try botd.decisions.lessonsInto(bot, a, &sys.writer, in.message); // goj30: past settled lessons
     const ev = try botd.trading.forMessage(bot, a, in.message); // goj30: desk/price evidence with ids
-    if (ev) |*s| try botd.trading.promptInto(s, &sys.writer);
+    if (ev) |*s| {
+        const flags = try botd.trading.promptInto(a, s, &sys.writer); // goj30 6/6: wrapped as untrusted data
+        if (flags.len > 0) std.log.warn("chat/stream: injection guard flagged desk data ({d} flag(s))", .{flags.len});
+    }
     var msgs: std.ArrayList(botd.Msg) = .empty;
     try msgs.append(a, .{ .role = "system", .content = sys.written() });
     const start = if (hist.len > stream_history) hist.len - stream_history else 0;
