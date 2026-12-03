@@ -1,0 +1,51 @@
+# Track E: loopback metrics + paper backtest queue worker.
+# Binds 127.0.0.1:8132 only. No egress required (replay reads the local cache).
+# PAPER ONLY — never places orders.
+[Unit]
+Description=Arcis paper desk aux (metrics 127.0.0.1:8132, backtest queue)
+After=network.target
+# Prefer a cache file when one exists, but start even if the first refresh is still running.
+Wants=arcis-feed-cache.service
+
+[Service]
+Type=simple
+User=arcis-bot
+Group=arcis-bot
+WorkingDirectory=/var/lib/arcis/dgb
+Environment=ARCIS_CACHE_DIR=/var/lib/arcis/dgb/cache
+Environment=ARCIS_BACKTEST_DIR=/var/lib/arcis/dgb/backtest
+Environment=ARCIS_QUEUE_MIRROR=/srv/arcis/research/queue
+Environment=ARCIS_DGB_BIN=/opt/arcis-bot/bin/arcis-dgb
+Environment=ARCIS_DESK_AUX_BIND=127.0.0.1
+Environment=ARCIS_DESK_AUX_PORT=8132
+ExecStart=/usr/bin/python3 /opt/arcis/desk-aux/desk_aux.py serve
+Restart=on-failure
+RestartSec=5
+Nice=10
+MemoryMax=128M
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arcis/dgb /srv/arcis/research/queue
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+[Install]
+WantedBy=multi-user.target
