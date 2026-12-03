@@ -40,6 +40,8 @@ pub const recall = @import("recall.zig");
 pub const calc = @import("calc");
 /// goj30 (t361u): decision log + settlement (decisions.json, lessons in memory.json).
 pub const decisions = @import("decisions_hook.zig");
+/// goj30 (t361u): risk-review gate (the paper tick enforces it; POST /risk/check runs it on given numbers).
+pub const risk = @import("risk_review");
 
 pub const Fact = struct { id: []const u8, t: i64, text: []const u8 };
 pub const Routine = struct {
@@ -539,6 +541,27 @@ fn handle(bot: *Bot, a: Allocator, req: *std.http.Server.Request) !void {
         }
         const v = calc.eval(in.expr, &.{}) catch |e| return respondJson(req, a, .bad_request, .{ .@"error" = @errorName(e) });
         return respondJson(req, a, .ok, .{ .expr = in.expr, .value = v, .deterministic = true });
+    }
+    // goj30: risk review. GET /risk = caps + last tick's verdicts + recent vetoes; POST /risk/check = dry run.
+    if (method == .GET and std.mem.eql(u8, path, "/risk")) {
+        const caps_raw = (bot.readFile(a, "dgb/zig-out/hearth/risk.json") catch null) orelse "{}";
+        const caps = risk.parseCaps(a, caps_raw);
+        const latest_raw = (bot.readFile(a, "dgb/zig-out/hearth/risk/latest.json") catch null) orelse "null";
+        const latest = std.json.parseFromSliceLeaky(std.json.Value, a, latest_raw, .{}) catch std.json.Value{ .null = {} };
+        var vetoes: std.ArrayList(decisions.Decision) = .empty;
+        bot.mu.lockUncancelable(bot.io);
+        for (decisions.loadLog(bot, a)) |d| if (std.mem.eql(u8, d.status, "veto")) try vetoes.append(a, d);
+        bot.mu.unlock(bot.io);
+        const start = if (vetoes.items.len > 20) vetoes.items.len - 20 else 0;
+        return respondJson(req, a, .ok, .{ .caps = caps, .latest = latest, .vetoes = vetoes.items[start..], .paper_only = true });
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/risk/check")) {
+        const In = struct { caps: ?risk.Caps = null, proposal: risk.Proposal };
+        const in = std.json.parseFromSliceLeaky(In, a, body, .{ .ignore_unknown_fields = true }) catch
+            return respondJson(req, a, .bad_request, .{ .@"error" = "bad_json" });
+        const caps = in.caps orelse risk.parseCaps(a, (bot.readFile(a, "dgb/zig-out/hearth/risk.json") catch null) orelse "{}");
+        const v = risk.review(a, caps, in.proposal) catch |e| return respondJson(req, a, .bad_request, .{ .@"error" = @errorName(e) });
+        return respondJson(req, a, .ok, .{ .verdict = v, .caps = caps, .dry_run = true });
     }
     // goj30: decision log (paper calls + settlement against actual closes).
     if (std.mem.eql(u8, path, "/decisions")) {

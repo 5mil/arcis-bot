@@ -11,6 +11,8 @@ const desk_mod = @import("dgb_desk");
 const live = @import("live_feed");
 /// goj30 (t361u): each tick's trades are recorded as calls for arcis-botd's decision log (settled later).
 const dlog = @import("decision_log");
+/// goj30: every tick's trades pass the risk review (caps in hearth risk.json) before they are committed.
+const risk = @import("risk_review");
 
 pub const Routine = struct {
     desk: desk_mod.Desk,
@@ -18,6 +20,8 @@ pub const Routine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     hearth: std.Io.Dir,
+    /// goj30: vetoes from the last runOnce (shown in the observation)
+    vetoes: []const desk_mod.Desk.Veto = &.{},
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, hearth: std.Io.Dir) !Routine {
         return .{
@@ -35,14 +39,58 @@ pub const Routine = struct {
     }
 
     /// One paper tick + observation. Feed failure leaves ledgers untouched.
+    /// goj30: trades are risk-reviewed first; a vetoed ledger is left as it was and the veto is logged.
     pub fn runOnce(self: *Routine, now_ms: i64) !void {
         var ls = dgb.ListSink.init(self.gpa);
         defer ls.deinit();
-        self.desk.tickOnce(now_ms, self.feed.feed(), ls.sink()) catch |err| {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const caps = self.loadCaps(a);
+        const vetoes = self.desk.tickReviewed(a, now_ms, self.feed.feed(), ls.sink(), caps) catch |err| {
             try self.writeFail(now_ms, err);
             return;
         };
+        self.vetoes = vetoes;
+        self.writeVetoes(a, now_ms, vetoes) catch |e| std.debug.print("risk log: {s}\n", .{@errorName(e)});
         try self.writeObservation(now_ms, &ls);
+    }
+
+    /// Caps from hearth risk.json; a missing file is created with the defaults so they are easy to edit.
+    fn loadCaps(self: *Routine, a: std.mem.Allocator) risk.Caps {
+        const raw = self.hearth.readFileAlloc(self.io, "risk.json", a, .limited(64 << 10)) catch {
+            const s = std.json.Stringify.valueAlloc(a, risk.default_caps, .{ .whitespace = .indent_1 }) catch return risk.default_caps;
+            self.hearth.writeFile(self.io, .{ .sub_path = "risk.json", .data = s }) catch {};
+            return risk.default_caps;
+        };
+        return risk.parseCaps(a, raw);
+    }
+
+    /// Veto log: risk/vetoes/<t>-<ledger>.json (reason + numbers), risk/latest.json (last tick's verdicts), and a
+    /// "veto" record in the decision outbox so the decision log shows what was blocked and why.
+    fn writeVetoes(self: *Routine, a: std.mem.Allocator, now_ms: i64, vetoes: []const desk_mod.Desk.Veto) !void {
+        try self.hearth.createDirPath(self.io, "risk/vetoes");
+        const Latest = struct { t: i64, vetoes: []const desk_mod.Desk.Veto };
+        try self.hearth.writeFile(self.io, .{ .sub_path = "risk/latest.json", .data = try std.json.Stringify.valueAlloc(a, Latest{ .t = now_ms, .vetoes = vetoes }, .{}) });
+        if (vetoes.len == 0) return;
+        try self.hearth.createDirPath(self.io, "decisions/outbox");
+        const px = if (self.feed.hourly.len > 0) self.feed.hourly[self.feed.hourly.len - 1].c else 0;
+        for (vetoes) |v| {
+            const led = @tagName(v.ledger);
+            try self.hearth.writeFile(self.io, .{ .sub_path = try std.fmt.allocPrint(a, "risk/vetoes/{d}-{s}.json", .{ now_ms, led }), .data = try std.json.Stringify.valueAlloc(a, .{ .t = now_ms, .ledger = led, .verdict = v.verdict, .proposal = v.proposal }, .{}) });
+            const rec: dlog.Decision = .{
+                .id = try std.fmt.allocPrint(a, "v{d}-{s}", .{ now_ms, led }),
+                .ts = now_ms,
+                .symbol = "DGB",
+                .source = try std.fmt.allocPrint(a, "desk:{s}", .{led}),
+                .thesis = try std.fmt.allocPrint(a, "{s} tick proposed {d} BUY / {d} SELL; blocked by risk review", .{ led, v.proposal.buys, v.proposal.sells }),
+                .rating = if (v.proposal.buys >= v.proposal.sells) "buy" else "sell",
+                .entry_price = px,
+                .status = "veto",
+                .veto_reason = v.verdict.reason,
+            };
+            try self.hearth.writeFile(self.io, .{ .sub_path = try std.fmt.allocPrint(a, "decisions/outbox/{d}-{s}-veto.json", .{ now_ms, led }), .data = try std.json.Stringify.valueAlloc(a, rec, .{}) });
+        }
     }
 
     fn writeObservation(self: *Routine, now_ms: i64, ls: *dgb.ListSink) !void {
@@ -66,6 +114,8 @@ pub const Routine = struct {
                 try w.print("  {s} (not yet created)\n", .{@tagName(n)});
             }
         }
+        // goj30: risk review verdicts (lines start with two spaces + "risk", so existing parsers ignore them)
+        for (self.vetoes) |v| try w.print("  risk {s} VETO rule={s}: {s}\n", .{ @tagName(v.ledger), v.verdict.rule, v.verdict.reason });
         // last few events
         const evs = ls.list.items;
         const start = if (evs.len > 5) evs.len - 5 else 0;
