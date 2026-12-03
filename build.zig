@@ -43,6 +43,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     wallets_mod.addOptions("build_options", options);
+    // goj30 (t361u): framework modules shared by arcis-botd and the paper tick (pure Zig, std only, paper only).
+    const calc_mod = b.createModule(.{ .root_source_file = b.path("src/calc.zig"), .target = target, .optimize = optimize });
+    const dlog_mod = b.createModule(.{ .root_source_file = b.path("src/decision_log.zig"), .target = target, .optimize = optimize });
+    const goj30_mods = [_]*std.Build.Module{ calc_mod, dlog_mod };
+
     const routine_mod = b.createModule(.{
         .root_source_file = b.path("src/dgb_routine.zig"),
         .target = target,
@@ -51,6 +56,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "arcis_dgb", .module = dgb_mod },
             .{ .name = "dgb_desk", .module = desk_mod },
             .{ .name = "live_feed", .module = live_mod },
+            .{ .name = "decision_log", .module = dlog_mod },
         },
     });
 
@@ -98,6 +104,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/arcis_botd.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "calc", .module = calc_mod },
+            .{ .name = "decision_log", .module = dlog_mod },
+        },
     });
     const botd = b.addExecutable(.{ .name = "arcis-botd", .root_module = botd_mod });
     b.installArtifact(botd);
@@ -112,6 +122,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(dgb_tests).step);
     const live_tests = b.addTest(.{ .root_module = live_mod });
     test_step.dependOn(&b.addRunArtifact(live_tests).step);
+    for (goj30_mods) |m| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
+    const routine_tests = b.addTest(.{ .root_module = routine_mod });
+    test_step.dependOn(&b.addRunArtifact(routine_tests).step);
 
     const gen = b.addSystemCommand(&.{ "python3", "tools/gen_dgb_wallet.py" });
     b.step("gen-wallet", "Generate a DigiByte funding keypair").dependOn(&gen.step);
