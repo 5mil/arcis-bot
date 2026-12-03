@@ -28,7 +28,10 @@ pub fn deskStore(bot: *botd.Bot, a: Allocator) !evidence.Store {
                 first = false;
             }
             if (s.items.items.len >= 16) break;
-            _ = try s.add("desk", "paper-desk:latest", "", ts, 0, line);
+            // The tick's own feed-evidence lines/tags ([e1,e5]) use the tick's id space; botd re-issues ids, so
+            // drop those lines (the cached closes below carry the prices) and strip the tags to avoid collisions.
+            if (std.mem.startsWith(u8, line, "evidence [")) continue;
+            _ = try s.add("desk", "paper-desk:latest", "", ts, 0, stripTickTags(line));
         }
     }
     for (dl.symbols) |sym| {
@@ -37,6 +40,19 @@ pub fn deskStore(bot: *botd.Bot, a: Allocator) !evidence.Store {
         _ = try s.add("close", "price-cache", sym, b.t, b.c, try std.fmt.allocPrint(a, "{s} hourly close {s} at t={d}", .{ sym, dl.fmtPrice(&pb, b.c), b.t }));
     }
     return s;
+}
+
+/// "S1 score=1 lots=0 [e1,e5]" -> "S1 score=1 lots=0".
+pub fn stripTickTags(line: []const u8) []const u8 {
+    if (line.len > 0 and line[line.len - 1] == ']') {
+        if (std.mem.lastIndexOf(u8, line, " [e")) |i| return std.mem.trimEnd(u8, line[0..i], " ");
+    }
+    return line;
+}
+
+test "stripTickTags" {
+    try std.testing.expectEqualStrings("S1 score=1 lots=0", stripTickTags("S1 score=1 lots=0 [e1,e5]"));
+    try std.testing.expectEqualStrings("risk S1 VETO rule=position", stripTickTags("risk S1 VETO rule=position"));
 }
 
 /// Evidence for a chat turn about trading (null when the turn is not about trading or nothing is available).
@@ -86,7 +102,7 @@ test "desk store and finish over a temp hearth" {
     try std.testing.expect((try forMessage(&bot, a, "how is the paper desk?")) == null); // nothing on disk yet
     try tmp.dir.createDirPath(io, "dgb/zig-out/hearth/observations");
     try tmp.dir.createDirPath(io, "dgb/cache");
-    try tmp.dir.writeFile(io, .{ .sub_path = desk_obs, .data = "1796306412669 dgb-desk-tick source=cryptocom stale=false bars=99 events=0\n  S1 score=385528 usd=963.91 mode=DGB fills=0 lots=0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = desk_obs, .data = "1796306412669 dgb-desk-tick source=cryptocom stale=false bars=99 events=0\n  S1 score=385528 usd=963.91 mode=DGB fills=0 lots=0 [e1,e5]\n  evidence [e1] DGB hourly close 0.0025 at t=1 source=cryptocom\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "dgb/cache/latest.json", .data = "{\"hourly\":[[1000,1,1,1,0.0025,59000,44,70]]}" });
     try std.testing.expect((try forMessage(&bot, a, "write a poem")) == null);
     const s = (try forMessage(&bot, a, "how is the paper desk?")).?;
@@ -96,6 +112,8 @@ test "desk store and finish over a temp hearth" {
     const flags = try promptInto(a, &s, &w.writer);
     try std.testing.expectEqual(@as(usize, 0), flags.len);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "[e2] desk paper-desk:latest: S1 score=385528") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "lots=0 [e1,e5]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "evidence [e1]") == null);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "<<untrusted source=\"paper-desk\">>") != null);
     const f = try finish(a, &s, "S1 is at $963.91 [e2] and DGB 0.0025 [e3]; RSI is 80 [e40].");
     try std.testing.expectEqual(@as(usize, 2), f.cited.len);
