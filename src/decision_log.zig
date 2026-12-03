@@ -109,7 +109,23 @@ pub fn parseCache(a: Allocator, raw: []const u8, symbol: []const u8) ![]Bar {
         if (row.len <= col or !(row[col] > 0)) continue;
         try out.append(a, .{ .t = @intFromFloat(row[0]), .c = row[col] });
     }
+    // The cache has two writers (desk_aux refresh: oldest first; dgb-routine live feed: currently newest first),
+    // so order by time here; latestClose/closeAt rely on ascending bars.
+    std.mem.sort(Bar, out.items, {}, struct {
+        fn lt(_: void, x: Bar, y: Bar) bool {
+            return x.t < y.t;
+        }
+    }.lt);
     return out.items;
+}
+
+test "parseCache orders bars oldest first whatever the writer's order" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const raw = "{\"hourly\":[[3600000,1,1,1,0.3,9,9,9],[0,1,1,1,0.1,9,9,9],[7200000,1,1,1,0.5,9,9,9]]}";
+    const bars = try parseCache(arena.allocator(), raw, "DGB");
+    try std.testing.expectEqual(@as(i64, 7200000), latestClose(bars).?.t);
+    try std.testing.expectEqual(@as(f64, 0.3), closeAt(bars, 3600000).?.c);
 }
 
 pub fn latestClose(bars: []const Bar) ?Bar {
