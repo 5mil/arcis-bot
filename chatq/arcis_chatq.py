@@ -19,7 +19,7 @@ when MemAvailable allows it. Never: keys, wallets, orders, shell.
 
 Extra endpoints: GET /health, GET /stats, POST /route, POST /compact, POST /check.
 """
-import hashlib, json, os, re, sys, threading, time, urllib.error, urllib.request
+import hashlib, json, os, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,10 +38,10 @@ COLD_HARD_AT = float(E("CHATQ_COLD_HARD_AT", "2.0"))  # ... and >= this when the
 CTX_HIGH = int(E("CHATQ_CTX_HIGH", "3000"))       # est. history tokens before compaction kicks in
 CTX_LOW = int(E("CHATQ_CTX_LOW", "1500"))         # verbatim recent history kept after compaction
 KEEP_RECENT = 4                                     # always keep the last N turns verbatim
-AUTO_MODELS = ("arcis-auto", "arcis-fast", "arcis-think")
+AUTO_MODELS = ("arcis-auto", "arcis-fast", "arcis-think", "arcis-task")   # arcis-task: task router, no persona (Arcis Bot)
 THINK_STYLE = {"gpt-oss-20b": "effort", "glm-4.7-flash": "toggle", "qwen3.5-35b-a3b": "toggle",
                "qwen3.5-9b": "toggle", "qwen3.5-4b": "toggle", "qwen3-4b-instruct": "none",
-               "qwen3-30b-a3b-instruct": "none"}
+               "qwen3-30b-a3b-instruct": "none", "inkling-2-mini": "effort"}
 UA = "arcis-chatq/1 (loopback)"
 VERSION = "1.0"
 
@@ -173,7 +173,7 @@ def last_user(messages):
         if m.get("role") == "user": return msg_text(m)
     return ""
 
-def decide(model, messages, think="auto"):
+def _decide_chat(model, messages, think="auto"):
     """-> route dict: model, tier, think (off|medium|on), score, reasons, note."""
     think = think if think in ("auto", "on", "off") else "auto"
     if model == "arcis-fast": think = "off"
@@ -198,6 +198,294 @@ def decide(model, messages, think="auto"):
     else: r["think"] = "low" if THINK_STYLE.get(BIG) == "effort" else "off"
     if not warm: r["note"] = f"waking {BIG} (cold start, ~20-60 s)"
     return r
+
+
+# ------------------------------------------------------------------ task router (t354u)
+# Picks model + tool groups per request instead of locking onto one. Order in each list = preference.
+# warm+idle beats cold; a cold specialist (code/vision) wins only if it fits RAM now (MemAvailable - peak >= HEADROOM).
+# Anything unavailable falls through; SMALL is the last resort so a request never fails for lack of a model.
+ROUTER_ON = E("CHATQ_TASK_ROUTER", "1") != "0"
+HEADROOM_GB = float(E("CHATQ_HEADROOM_GB", "3"))
+COLD_OK = {"code", "vision"}
+# t371u: a cold specialist (gpt-oss-20b ~106 s + 12 GB) is only worth waking for a genuinely heavy code ask; a short/simple
+# one is answered at once by the warm small model. CHATQ_COLD_CODE_CHARS=0 restores the old always-cold-load behaviour.
+COLD_CODE_CHARS = int(E("CHATQ_COLD_CODE_CHARS", "600"))
+_HEAVY_CODE = re.compile(r"```|\b(refactor|stack ?trace|traceback|segfault|unit tests?|pull request|dockerfile|architecture|rewrite|migrate|multi-?file)\b|\.(zig|py|js|ts|rs|c|cpp|go|sh)\b", re.I)
+def heavy_code(text):
+    if COLD_CODE_CHARS <= 0: return True
+    t = text or ""
+    return len(t) >= COLD_CODE_CHARS or bool(_HEAVY_CODE.search(t))
+def _tail(l): return l + [x for x in ("qwen3-1.7b",) if x not in l]
+TASK_TABLE = {
+    "quick":  {"prefer": ["qwen3-4b-instruct", "qwen3-1.7b", "phi-4-mini"], "tools": ["memory"]},
+    "reason": {"prefer": ["gpt-oss-20b", "qwen3.5-9b", "phi-4", "qwen3-4b-instruct"], "tools": ["memory", "ops", "research", "web"]},
+    "code":   {"prefer": ["qwen3-coder-30b-a3b", "gpt-oss-20b", "qwen2.5-coder-7b", "qwen3-4b-instruct"], "tools": ["memory", "uploads", "ops"]},
+    "vision": {"prefer": ["inkling-2-mini"], "tools": ["vision", "memory", "uploads"]},
+    "image":  {"prefer": ["qwen3-4b-instruct"], "tools": ["image", "memory"]},
+    "search": {"prefer": ["gpt-oss-20b", "qwen3-4b-instruct"], "tools": ["web", "memory"]},
+    "kb":     {"prefer": ["qwen3-4b-instruct", "gpt-oss-20b"], "tools": ["memory", "uploads"]},
+    "long":   {"prefer": ["gpt-oss-20b", "qwen3-4b-instruct"], "tools": ["uploads", "memory"]},
+    "voice":  {"prefer": ["qwen3-4b-instruct"], "tools": ["voice", "memory"], "note": "STT whisper :8120, TTS piper :8121 (not LLMs)"},
+}
+_IMG_GEN_RE = re.compile(r"\b(draw|paint|sketch|render|generate|make|create)\b.{0,30}\b(image|picture|photo|illustration|logo|icon|art(work)?|wallpaper)\b", re.I)
+_VISION_RE = re.compile(r"\b(this|the|attached|uploaded)\s+(image|picture|photo|screenshot|screen ?cap|diagram|chart|graph)\b|\bwhat('s| is) in (this|the) (image|picture|photo)\b|\b(ocr|read the text (in|from))\b", re.I)
+_SEARCH_RE = re.compile(r"\b(search|google|look ?up|browse|web|online|internet|news|latest|current|today|tonight|this week|weather|who won|stock price|price of|release date|https?://)\b", re.I)
+_CODE_STRONG = re.compile(r"```|\b(function|refactor|compile|unit test|stack ?trace|traceback|segfault|regex|sql query|implement|patch|diff|bash script|dockerfile|pull request|bug in|fix (the|this) (bug|code|error))\b|\.(zig|py|js|ts|rs|c|cpp|go|sh)\b", re.I)
+_CODE_RE = re.compile(_CODE_STRONG.pattern + r"|\b(zig|python|javascript|typescript|rust)\b", re.I)
+_KB_RE = re.compile(r"\b(my notes|my files|my documents?|knowledge base|what did i (say|tell|upload)|remember (that|when)|recall|did i (mention|upload)|from my (memory|notes|uploads?))\b", re.I)
+_VOICE_RE = re.compile(r"\b(transcribe|transcription|read (it|this) aloud|speak (it|this)|text[- ]to[- ]speech|speech[- ]to[- ]text|voice (reply|note))\b", re.I)
+
+def _parts(m):
+    c = m.get("content")
+    return c if isinstance(c, list) else []
+
+def has_part(messages, kinds):
+    for m in messages or []:
+        for p in _parts(m):
+            if isinstance(p, dict) and p.get("type") in kinds: return True
+    return False
+
+def task_classify(text, messages=None):
+    t = (text or "").strip(); why = []
+    if has_part(messages, ("image_url", "input_image", "image")): return "vision", ["image attached"]
+    if has_part(messages, ("input_audio", "audio")) or _VOICE_RE.search(t): return "voice", ["voice request"]
+    if _IMG_GEN_RE.search(t): return "image", ["image generation request"]
+    if _VISION_RE.search(t): return "vision", ["asks about an image"]
+    toks = sum(est_tokens(msg_text(m)) for m in messages or [])
+    if toks > 6000: return "long", [f"~{toks} tokens of context"]
+    if _KB_RE.search(t): return "kb", ["memory/files question"]
+    if _SEARCH_RE.search(t) and not _CODE_STRONG.search(t): return "search", ["needs fresh/web info"]
+    if _CODE_RE.search(t): return "code", ["code/edit request"]
+    return "chat", []
+
+def _cat_port(inst):
+    m = catalog().get(inst) or {}
+    return m.get("port")
+
+def inst_running(inst):
+    if inst == BIG: return big_warm()
+    port = _cat_port(inst)
+    return bool(port) and url_ok(f"http://127.0.0.1:{port}/health")
+
+def inst_busy(inst):
+    port = 8181 if inst == BIG else _cat_port(inst)
+    if not port: return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/slots", timeout=2) as r:
+            return any(s.get("is_processing") for s in json.loads(r.read()))
+    except Exception:
+        return False
+
+def inst_loadable(inst):
+    m = catalog().get(inst)
+    if not m: return False
+    return mem_available_gb() - float(m.get("peak_rss_gb") or m.get("size_gb") or 0) >= HEADROOM_GB
+
+def pick_for_task(task, text=None):
+    """-> (model, how, fallbacks). Never returns nothing: SMALL is the floor."""
+    prefer = [i for i in _tail(TASK_TABLE[task]["prefer"]) if i in catalog() or i == BIG]
+    warm_idle = warm_busy = cold = None
+    for rank, inst in enumerate(prefer):
+        if inst_running(inst):
+            if inst_busy(inst): warm_busy = warm_busy or (rank, inst)
+            else: warm_idle = warm_idle or (rank, inst)
+        elif cold is None and inst_loadable(inst): cold = (rank, inst)
+    if warm_idle and cold and task in COLD_OK and cold[0] < warm_idle[0] and (task != "code" or heavy_code(text)): pick, how = cold[1], "cold-load specialist"
+    elif warm_idle: pick, how = warm_idle[1], "warm"
+    elif cold: pick, how = cold[1], "loadable"
+    elif warm_busy: pick, how = warm_busy[1], "busy (queued)"
+    else: pick, how = SMALL, "fallback"
+    fb = []
+    for i in prefer + [SMALL, "qwen3-1.7b"]:
+        if i != pick and i not in fb: fb.append(i)
+    # warm ones first so a failed cold load degrades to something already running
+    fb.sort(key=lambda i: (0 if inst_running(i) else 1))
+    return pick, how, fb
+
+def decide(model, messages, think="auto"):
+    """Task router for arcis-auto / arcis-task; arcis-fast and arcis-think keep their fixed behaviour."""
+    if not ROUTER_ON or model in ("arcis-fast", "arcis-think"):
+        return _decide_chat(model, messages, think)
+    text = last_user(messages)
+    task, why = task_classify(text, messages)
+    if ORCH_ON and model in ("arcis-auto", "arcis-task") and task != "vision":
+        pl_ = plan_for(text, messages)
+        if pl_: return {"model": SMALL, "tier": "plan", "task": "plan", "requested": model, "think": "off", "tools": ["memory"],
+                        "reasons": [f"{len(pl_)} subtasks: " + ", ".join(s["kind"] for s in pl_)], "plan": [{"n": s["n"], "kind": s["kind"]} for s in pl_], "fallbacks": []}
+    if task == "chat":
+        r = _decide_chat(model, messages, think)
+        task = "reason" if r.get("model") == BIG else "quick"
+        r.update(task=task, tools=TASK_TABLE[task]["tools"])
+        fb = [i for i in TASK_TABLE[task]["prefer"] if i != r["model"]]
+        if SMALL not in fb and r["model"] != SMALL: fb.append(SMALL)
+        r["fallbacks"] = fb
+        return r
+    model_pick, how, fb = pick_for_task(task, text)
+    r = {"model": model_pick, "tier": task, "task": task, "how": how, "requested": model, "fallbacks": fb,
+         "tools": TASK_TABLE[task]["tools"], "reasons": why, "think": "off"}
+    if TASK_TABLE[task].get("note"): r["note"] = TASK_TABLE[task]["note"]
+    if model_pick == BIG: r["think"] = "low" if THINK_STYLE.get(BIG) == "effort" else "off"
+    if task == "vision" and model_pick != "inkling-2-mini":
+        r["note"] = "no vision model is loaded or fits RAM; images are described through the arcis-tools vision tool"
+    return r
+
+
+def warm_llms():
+    """Any loaded chat-capable LLM, smallest first (t356u: never fail while some model is loaded)."""
+    out = []
+    for inst, m in catalog().items():
+        if (m.get("kind") or "llm") != "llm": continue
+        if inst_running(inst) and not inst_busy(inst):
+            out.append((float(m.get("size_gb") or m.get("peak_rss_gb") or 99), inst))
+    return [i for _, i in sorted(out)]
+
+def rescue_route(route):
+    """If the chosen model isn't loaded and no model can be loaded, answer with a loaded one."""
+    m = route.get("model")
+    if m and inst_running(m): return route
+    warm = warm_llms()
+    if not warm: return route
+    alt = warm[0]
+    fb = [x for x in (route.get("fallbacks") or []) if x != alt]
+    route["fallbacks"] = warm + [x for x in fb if x not in warm]
+    if m and not inst_running(m) and not inst_loadable(m):
+        route["fallback"] = f"{m} not loaded and won't fit; answered by loaded {alt}"
+        route["model"] = alt
+    return route
+
+# ------------------------------------------------------------------ orchestrator (t355u)
+# Plan -> assign each subtask to the best warm model/tool -> run in parallel across different models
+# (same model = sequential, one slot) -> merge. Never fails: dead/busy/too-big models fall through the chain
+# to SMALL; weak drafts are bootstrapped (small draft -> bigger warm model refines; else one self-refine pass).
+ORCH_ON = E("CHATQ_ORCH", "1") != "0"
+SEARX = E("CHATQ_SEARX", "http://127.0.0.1:8141").rstrip("/")
+SMALL_TIER = {"qwen3-4b-instruct", "qwen3-1.7b", "phi-4-mini", "qwen2.5-1.5b", "qwen2.5-0.5b", "qwen3.5-4b"}
+_CLAUSE_RE = re.compile(r"(?:\n\s*(?:\d+[.)]|[-*\u2022])\s+)|(?<=[.?!])\s+|;\s+|\b(?:and then|then,|after that|also,|as well as|finally,)\s+", re.I)
+
+def split_clauses(text):
+    parts = [x.strip(" \n-*\u2022") for x in _CLAUSE_RE.split(text or "") if x and len(x.strip()) > 12]
+    return parts[:6]
+
+def plan_for(text, messages=None):
+    """-> list of {"n","text","kind"} when the request mixes >= 2 task kinds (or is a long multi-item spec), else []."""
+    clauses = split_clauses(text)
+    if len(clauses) < 2: return []
+    subs = []
+    for c in clauses:
+        k, _ = task_classify(c, None)
+        subs.append({"text": c, "kind": k})
+    kinds = {s["kind"] for s in subs if s["kind"] != "chat"}
+    items = len(re.findall(r"^\s*(\d+[.)]|[-*\u2022])\s+\S", text or "", re.M))
+    if len(kinds) < 2 and not (items >= 3 and len((text or "").split()) > 60): return []
+    # merge adjacent same-kind clauses so the plan stays small (<= 4 subtasks)
+    out = []
+    for s in subs:
+        k = s["kind"] if s["kind"] != "chat" else (out[-1]["kind"] if out else "chat")
+        if out and out[-1]["kind"] == k: out[-1]["text"] += " " + s["text"]
+        else: out.append({"text": s["text"], "kind": k})
+    for i, s in enumerate(out[:4], 1):
+        s["n"] = i
+        if s["kind"] == "chat": s["kind"] = "reason" if task_classify(s["text"], None)[0] == "chat" and _decide_chat("arcis-auto", [{"role": "user", "content": s["text"]}]).get("model") == BIG else "quick"
+    return out[:4]
+
+_SEARCH_LEAD = re.compile(r"^\s*(?:then[, ]+|also[, ]+|first[, ]+)?(?:please\s+)?(?:search|google|look\s*up|browse|find)(?:\s+(?:the\s+)?(?:web|internet|online))?(?:\s+(?:for|about|up))?\s+", re.I)
+def search_query(t):
+    """t371u: drop the imperative ('Search the web for ...') so SearXNG ranks on the topic, not the verb."""
+    q = _SEARCH_LEAD.sub("", t or "").strip(" .?!") or (t or "")
+    return q[:200]
+
+def searx(q, n=5):
+    try:
+        with urllib.request.urlopen(SEARX + "/search?format=json&q=" + urllib.parse.quote(q[:200]), timeout=12) as r:
+            res = json.loads(r.read()).get("results") or []
+        return "\n".join(f"- {x.get('title')}: {(x.get('content') or '')[:220]} ({x.get('url')})" for x in res[:n])
+    except Exception:
+        return ""
+
+def _warm_chain(kind):
+    model, how, fb = pick_for_task(kind)
+    chain = [i for i in [model] + fb if inst_running(i)]
+    for w in warm_llms():
+        if w not in chain: chain.append(w)
+    if not chain: chain = [model]
+    return chain
+
+def _ask(chain, system, user, max_tokens, think="off"):
+    last = None
+    for m in chain:
+        try:
+            txt = complete(m, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=max_tokens,
+                           temperature=0.3, think=("low" if m == BIG and think != "off" else "off"), timeout=600).strip()
+            if txt: return m, txt
+        except Exception as e:
+            last = e
+    raise last or Upstream(502, "no model answered")
+
+def solve_subtask(st, ctx):
+    t0 = now(); kind = st["kind"]; chain = _warm_chain(kind); extra = ""
+    if kind == "search":
+        found = searx(search_query(st["text"])); extra = ("\n\nWeb results (SearXNG):\n" + found) if found else "\n\n(no live web results were available; say what you can from general knowledge and flag it)"
+    sys_p = {"code": "You are a careful senior engineer. Give complete, correct code with a brief explanation.",
+             "search": "Answer ONLY from the web results given (they are newer than your training data; trust them over memory); cite the URLs you use; if they do not answer it, say so.",
+             "kb": "Answer from the provided context; say if memory is missing.",
+             "vision": "Describe what is asked; if no image can be seen, say so plainly."}.get(kind, "Answer clearly and concisely.")
+    prompt = (f"Overall request context:\n{ctx[:1500]}\n\nYour subtask: {st['text']}{extra}") if ctx else st["text"] + extra
+    try:
+        m, out = _ask(chain, sys_p, prompt, 1500 if kind == "code" else 900, "low" if kind in ("reason", "code") else "off")
+        st.update(model=m, how="direct", ok=True)
+    except Exception as e:
+        st.update(model=SMALL, how="failed", ok=False, error=str(e)[:160]); out = f"(could not complete: {str(e)[:120]})"
+        st["secs"] = round(now() - t0, 1); return out
+    # bootstrap: small draft -> refine by a bigger warm model, else one self-refine pass
+    if st["ok"] and kind in ("code", "reason", "search") and m in SMALL_TIER:
+        bigger = [i for i in chain if i not in SMALL_TIER and not inst_busy(i)] or [m]
+        try:
+            m2, out2 = _ask(bigger[:1], "Review the draft answer for errors and gaps. Return the corrected, complete final answer only.",
+                            f"Subtask: {st['text']}{extra}\n\nDraft answer:\n{out}", 1500 if kind == "code" else 900)
+            out, st["how"], st["refined_by"] = out2, "draft->refine", m2
+        except Exception:
+            pass
+    st["secs"] = round(now() - t0, 1)
+    return out
+
+def orchestrate(messages, max_workers=3):
+    text = last_user(messages); subs = plan_for(text, messages)
+    if not subs: subs = [{"n": 1, "text": text, "kind": task_classify(text, messages)[0]}]
+    for s in subs:
+        if s["kind"] == "chat": s["kind"] = "quick"
+    ctx = text[:1500]
+    results, by_model = {}, {}
+    for s in subs: by_model.setdefault((_warm_chain(s["kind"]) or [SMALL])[0], []).append(s)
+    def run_group(group):          # same model runs sequentially (one slot); different models run in parallel
+        for s in group: results[s["n"]] = solve_subtask(s, ctx if len(subs) > 1 else "")
+    ths = [threading.Thread(target=run_group, args=(g,), daemon=True) for g in list(by_model.values())[:max_workers]]
+    rest = [g for g in list(by_model.values())[max_workers:]]
+    for th in ths: th.start()
+    for th in ths: th.join()
+    for g in rest: run_group(g)
+    merged_by = None
+    if len(subs) == 1: final = results[1]
+    else:
+        body = "\n\n".join(f"### Part {s['n']} ({s['kind']}, {s.get('model')})\n{results.get(s['n'], '')}" for s in subs)
+        try:
+            chain = [i for i in [BIG, SMALL] if i == SMALL or (inst_running(i) and not inst_busy(i))]
+            merged_by, final = _ask(chain, "Merge the parts into ONE coherent answer to the user's request. Keep every concrete detail, code block and citation; remove duplication.",
+                                    f"Request: {text[:1500]}\n\n{body}", 1800)
+        except Exception:
+            final = body; merged_by = "concat"
+    return {"text": final, "merged_by": merged_by,
+            "plan": [{k: s.get(k) for k in ("n", "kind", "model", "how", "refined_by", "secs", "ok", "text")} for s in subs]}
+
+def strip_images(messages):
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            txt = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            n = sum(1 for p in c if isinstance(p, dict) and p.get("type") != "text")
+            m = dict(m, content=(txt + (f"\n[{n} image attachment(s) omitted: this model cannot see images; use the vision tool]" if n else "")).strip())
+        out.append(m)
+    return out
 
 # ------------------------------------------------------------------ persona
 _PERSONA = {"t": 0, "text": ""}
@@ -407,6 +695,9 @@ class H(BaseHTTPRequestHandler):
                                 "small": SMALL, "big": BIG, "big_warm": big_warm(), "mem_available_gb": round(mem_available_gb(), 1),
                                 "persona": bool(persona()), "models": list(AUTO_MODELS)})
         if p == "/stats": return self.j(200, STATS.summary())
+        if p == "/router": return self.j(200, {"on": ROUTER_ON, "table": TASK_TABLE, "small": SMALL, "big": BIG, "headroom_gb": HEADROOM_GB,
+                                              "mem_available_gb": round(mem_available_gb(), 1),
+                                              "running": {i: inst_running(i) for t in TASK_TABLE.values() for i in t["prefer"]}})
         if p == "/v1/models":
             data = [{"id": m, "object": "model", "owned_by": "arcis-chatq", "created": 0} for m in AUTO_MODELS]
             try:
@@ -426,6 +717,8 @@ class H(BaseHTTPRequestHandler):
             if p == "/route":
                 msgs = b.get("messages") or [{"role": "user", "content": str(b.get("text") or "")}]
                 return self.j(200, decide(b.get("model") or "arcis-auto", msgs, b.get("think") or "auto"))
+            if p == "/orchestrate":
+                return self.j(200, orchestrate(b.get("messages") or [{"role": "user", "content": str(b.get("text") or "")}]))
             if p == "/compact":
                 msgs, info = compact(b.get("messages") or [], b.get("key"), bool(b.get("wait")))
                 return self.j(200, {"messages": msgs, **info})
@@ -449,9 +742,12 @@ class H(BaseHTTPRequestHandler):
         t0 = now()
         if auto:
             route = decide(model, msgs, opts.get("think") or "auto")
-            if opts.get("persona", True): msgs = with_persona(msgs)
+            route = rescue_route(route)
+            if opts.get("persona", True) and model != "arcis-task": msgs = with_persona(msgs)
         else:
             route = {"model": model, "tier": "explicit", "think": opts.get("think") or "keep"}
+        if auto and route.get("task") == "plan":
+            return self.orchestrated(b, msgs, route, bool(b.get("stream")))
         info = {"compacted": False}
         if opts.get("compact", True): msgs, info = compact(msgs, opts.get("key"))
         pl = dict(b, model=route["model"], messages=msgs)
@@ -464,15 +760,25 @@ class H(BaseHTTPRequestHandler):
             pl["max_tokens"] = 1200
         meta = {"route": route, "context": info}
         stream = bool(b.get("stream"))
+        if auto and route["model"] != "inkling-2-mini" and has_part(msgs, ("image_url", "input_image", "image")):
+            pl["messages"] = strip_images(pl["messages"])
         try:
             up = open_chat(dict(pl, stream=stream))
         except Upstream as e:
-            if auto and route["model"] != SMALL:      # big model refused/unavailable -> answer fast instead
-                route.update(model=SMALL, tier="small", fallback=str(e)[:200], think="off"); pl["model"] = SMALL
-                pl.pop("chat_template_kwargs", None); apply_think(pl, SMALL, "off"); pl["max_tokens"] = min(int(pl.get("max_tokens") or 1200), 1200)
-                up = open_chat(dict(pl, stream=stream))
-            else:
-                raise
+            chain = [i for i in (route.get("fallbacks") or ([SMALL] if route["model"] != SMALL else [])) if i != route["model"]]
+            if not (auto and chain): raise
+            up, last_err = None, e          # preferred model refused/unavailable -> next candidate, never fail the request
+            for alt in chain:
+                try:
+                    route.update(fallback=f"{route['model']} -> {alt}: {str(last_err)[:160]}", model=alt, think="off")
+                    pl["model"] = alt; pl.pop("chat_template_kwargs", None); apply_think(pl, alt, "off")
+                    pl["max_tokens"] = min(int(pl.get("max_tokens") or 1200), 1200)
+                    pl["messages"] = strip_images(pl["messages"]) if alt != "inkling-2-mini" else pl["messages"]
+                    up = open_chat(dict(pl, stream=stream)); break
+                except Upstream as e2:
+                    last_err = e2
+            if up is None: raise last_err
+        if route["model"] == SMALL: STATS_LAST["t"] = now()
         row = {"t": t0, "model": route["model"], "tier": route.get("tier"), "score": route.get("score"), "think": route.get("think"),
                "stream": stream, "compacted": info.get("compacted"), "check": bool(opts.get("check"))}
         if not stream:
@@ -532,6 +838,18 @@ class H(BaseHTTPRequestHandler):
         STATS.add(row)
         self.after(b, opts, msgs, content)
 
+    def orchestrated(self, b, msgs, route, stream):
+        t0 = now(); res = orchestrate(b.get("messages") or msgs); meta = {"route": dict(route, plan=res["plan"], merged_by=res["merged_by"])}
+        STATS.add({"t": t0, "model": "orchestrator", "tier": "plan", "total": round(now() - t0, 2), "stream": stream})
+        cid = "chatq-orch-" + hashlib.sha1(f"{t0}{id(self)}".encode()).hexdigest()[:12]
+        if not stream:
+            return self.j(200, {"id": cid, "object": "chat.completion", "created": int(t0), "model": "arcis-orch",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": res["text"]}, "finish_reason": "stop"}], "arcis": meta})
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Cache-Control", "no-store"); self.end_headers()
+        def emit(o): self.wfile.write(b"data: " + json.dumps(o).encode() + b"\n\n"); self.wfile.flush()
+        emit(chunk(cid, "arcis-orch", {"role": "assistant"}, extra=meta)); emit(chunk(cid, "arcis-orch", {"content": res["text"]}))
+        emit(chunk(cid, "arcis-orch", {}, finish="stop")); self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+
     def after(self, b, opts, msgs, content):
         """Rolling summarization: precompute the next summary once history nears CTX_HIGH."""
         if not opts.get("compact", True) or not content: return
@@ -545,8 +863,23 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+KEEPWARM_S = int(E("CHATQ_KEEPWARM_S", "600"))
+STATS_LAST = {"t": 0}
+def keepwarm_loop():
+    """t371u: when nothing has used the small model for KEEPWARM_S, send a 1-token completion so its weights stay resident."""
+    while True:
+        time.sleep(max(60, KEEPWARM_S // 2))
+        try:
+            if STATS_LAST["t"] and now() - STATS_LAST["t"] < KEEPWARM_S: continue
+            if inst_busy(SMALL) or not inst_running(SMALL): continue
+            complete(SMALL, [{"role": "user", "content": "ok"}], max_tokens=1, think="off", timeout=60)
+            STATS_LAST["t"] = now()
+        except Exception:
+            pass
+
 def main():
     os.makedirs(STATE, mode=0o700, exist_ok=True)
+    if KEEPWARM_S > 0: threading.Thread(target=keepwarm_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H); srv.daemon_threads = True
     print(f"arcis-chatq {VERSION} on 127.0.0.1:{PORT} engine={ENGINE} small={SMALL} big={BIG}", flush=True)
     srv.serve_forever()
