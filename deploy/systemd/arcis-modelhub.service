@@ -1,0 +1,35 @@
+# arcis-modelhub: on-demand model manager (pull GGUF from Hugging Face / https URLs, register llama@<name>, start/stop).
+# Loopback only (127.0.0.1:8157); callers need the key in /etc/arcis-modelhub/token (group arcis-modelhub-rpc).
+# Runs as root because it writes /etc/llama, unit drop-ins, catalog.json and the coven sudoers allowlist; downloads
+# themselves run in a child process as the unprivileged arcis-modelhub user.
+[Unit]
+Description=Arcis model manager (127.0.0.1:8157; Hugging Face / URL GGUF pulls, llama@ register/start/stop)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/arcis-modelhub/arcis_modelhub.py
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+CPUWeight=30
+MemoryMax=512M
+UMask=0022
+StateDirectory=arcis-modelhub
+StateDirectoryMode=0755
+ProtectSystem=strict
+ReadWritePaths=/opt/llama/models /etc/llama /etc/systemd/system /etc/sudoers.d /var/lib/arcis-modelhub -/opt/coven/data/models.lock
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
