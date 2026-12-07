@@ -1,0 +1,114 @@
+"""bot_hub: coven-bot glue for the Arcis model manager (arcis-modelhub, 127.0.0.1:8157). 2026-12-07.
+
+* admin routes bot/admin/hub/* for the console Engine tab (coven checks session + TOTP, Origin + CSRF for POST and
+  never lets members reach bot/admin*; we re-check h.role here);
+* `/model ...` chat commands in the console Arcis Bot chat (bot/send): admin only, answered inline (no model call);
+  `/model use <name>` switches the conversation's model;
+* members cannot send `/model ...` into hearth (Arcis Bot daemon) chat either (chatq would act on it).
+Additive: wraps the existing send/hearth routes by name; everything else is untouched. Disable with
+COVEN_BOT_MODELHUB=0.
+"""
+import json, os, time
+import modelhub_cmd as Cmd
+
+G = None
+CLIENT = Cmd.Client()
+
+def _admin(h):
+    if getattr(h, "role", "member") != "admin": raise PermissionError("admin only")
+
+def _by(user): return f"coven:{user}"
+
+def _fwd(method, path, h, user, body=None, timeout=60):
+    _admin(h)
+    code, j = CLIENT.call(method, path, body, by=_by(user), timeout=timeout)
+    if G and method == "POST" and G.get("baudit"):
+        try: G["baudit"](user, "modelhub." + path.strip("/").split("?")[0], (body or {}).get("name") or (body or {}).get("spec"), "models", code=code)
+        except Exception: pass
+    return code, j
+
+def _q(q, *keys):
+    import urllib.parse
+    return urllib.parse.urlencode({k: q[k] for k in keys if q.get(k)})
+
+def r_models(h, user, q): return _fwd("GET", "/models", h, user)
+def r_jobs(h, user, q): return _fwd("GET", "/jobs", h, user)
+def r_job(h, user, q): return _fwd("GET", "/job?" + _q(q, "id"), h, user)
+def r_search(h, user, q): return _fwd("GET", "/hf/search?" + _q(q, "q", "limit"), h, user, timeout=30)
+def r_files(h, user, q): return _fwd("GET", "/hf/files?" + _q(q, "repo"), h, user, timeout=30)
+def r_fit(h, user, q): return _fwd("GET", "/fit?" + _q(q, "name"), h, user)
+def _post(path, timeout=60):
+    def fn(h, user, q):
+        _admin(h); return _fwd("POST", path, h, user, h.body() or {}, timeout=timeout)
+    return fn
+
+ROUTES = {
+    ("GET", "admin/hub/models"): r_models, ("GET", "admin/hub/jobs"): r_jobs, ("GET", "admin/hub/job"): r_job,
+    ("GET", "admin/hub/search"): r_search, ("GET", "admin/hub/files"): r_files, ("GET", "admin/hub/fit"): r_fit,
+    ("POST", "admin/hub/pull"): _post("/pull"), ("POST", "admin/hub/plan"): _post("/plan"),
+    ("POST", "admin/hub/cancel"): _post("/cancel"), ("POST", "admin/hub/start"): _post("/start", 58),
+    ("POST", "admin/hub/stop"): _post("/stop"), ("POST", "admin/hub/delete"): _post("/delete"),
+    ("POST", "admin/hub/chat"): _post("/chat", 58),
+}
+
+class _Cached:
+    """Let a wrapped route read the JSON body again after we peeked at it."""
+    def __init__(self, h, body): self._h, self._b = h, body
+    def __getattr__(self, k): return getattr(self._h, k)
+    def body(self): return self._b
+
+def _send_cmd(h, user, b, orig):
+    g = G; text = str(b.get("text") or "").strip(); cid = b.get("conv", "")
+    if getattr(h, "role", "member") != "admin": return 403, {"error": "/model commands are admin-only"}
+    with g["db"]() as c:
+        cv = g["conv_owned"](c, cid, user)
+        if not cv: return 404, {"error": "no such conversation"}
+    res = Cmd.handle(text, CLIENT, by=_by(user))
+    model = cv.get("model") or g["DEFAULT_MODEL"]
+    use = res.get("use")
+    if use:
+        new = "arcis-auto" if use == "auto" else use
+        if use != "auto" and not g["valid_model"](new, "llm"):
+            res["text"] = f"⚠️ {new} is not a chat model in the catalog."; new = None
+        if new: model = new
+    t = g["now"](); um, am = g["new_id"](), g["new_id"]()
+    with g["_db_lock"], g["db"]() as c:
+        c.execute("INSERT INTO msgs(id,conv,role,content,status,created,meta) VALUES(?,?,?,?,?,?,?)",
+                  (um, cid, "user", text, "done", t, json.dumps({"mode": "chat"})))
+        c.execute("INSERT INTO msgs(id,conv,role,content,model,status,created,meta) VALUES(?,?,?,?,?,?,?,?)",
+                  (am, cid, "assistant", res["text"], model, "done", t + 0.001, json.dumps({"mode": "chat", "modelhub": True})))
+        if use: c.execute("UPDATE convs SET model=? WHERE id=?", (model, cid))
+        if cv.get("title") in ("New chat",): c.execute("UPDATE convs SET title=? WHERE id=?", (text[:60], cid))
+    g["touch_conv"](cid)
+    return 200, {"user_msg": um, "msg": am, "mode": "chat", "model": model, "modelhub": True}
+
+def install(g):
+    global G
+    if os.environ.get("COVEN_BOT_MODELHUB", "1") == "0":
+        print("bot_hub: disabled (COVEN_BOT_MODELHUB=0)", flush=True); return False
+    need = ("ROUTES", "db", "conv_owned", "valid_model", "now", "new_id", "_db_lock", "touch_conv", "DEFAULT_MODEL")
+    missing = [n for n in need if n not in g]
+    if missing:
+        print(f"bot_hub: not installed, coven-bot lacks {missing}", flush=True); return False
+    G = g; R = g["ROUTES"]
+    o_send = R.get(("POST", "send"))
+    if o_send:
+        def r_send(h, user, q):
+            b = h.body()
+            if Cmd.is_command(str(b.get("text") or "")) and b.get("mode", "chat") != "med":
+                return _send_cmd(h, user, b, o_send)
+            return o_send(_Cached(h, b), user, q)
+        R[("POST", "send")] = r_send
+    for key in [k for k in R if k[0] == "POST" and k[1].startswith("hearth/") and ("chat" in k[1])]:
+        o = R[key]
+        def wrap(o=o):
+            def fn(h, user, q):
+                b = h.body()
+                if Cmd.is_command(str(b.get("message") or "")) and getattr(h, "role", "member") != "admin":
+                    return 403, {"error": "/model commands are admin-only"}
+                return o(_Cached(h, b), user, q)
+            return fn
+        R[key] = wrap()
+    R.update(ROUTES)
+    print("bot_hub: installed (/model chat commands + bot/admin/hub/*)", flush=True)
+    return True
