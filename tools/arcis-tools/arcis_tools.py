@@ -16,7 +16,7 @@ Tool policy (enforced here, not by the model):
 Routes:
   GET  /health                      GET  /tools
   POST /agent/chat {messages,role}  -> tool-calling loop, cited answer
-  POST /web/search {q}  POST /web/read {url}  POST /web/answer {q}
+  POST /web/search {q}  POST /web/read {url}  POST /web/answer {q}  POST /web/context {text}  (t390u)
   POST /task {goal}  GET /task/<id>  GET /tasks            (admin; multi-step runner)
   POST /vision/describe {image_b64,question}                (on-demand local VLM)
   POST /image/generate {prompt}  GET /image/<id>  GET /image/<id>.png   (admin; CPU sd.cpp)
@@ -26,6 +26,7 @@ Routes:
 import base64, hmac, http.client, io, ipaddress, json, os, re, secrets, shutil, socket, ssl
 import subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import web_prefetch as WP   # t390u: deterministic URL / web-lookup prefetch (the model no longer has to choose to call read_page)
 import gateway_guard as GG   # t368u: injection guard (port of untrusted.zig) + calc bridge to arcis-botd /calc
 
 E = os.environ.get
@@ -710,7 +711,8 @@ def run_tool(name, args, role, ctx, task=False):
         audit(role, "tool." + name, json.dumps(args)[:200], ok=False, ms=(time.time() - t0) * 1000, err=e)
         return f"tool error: {e.__class__.__name__}: {str(e)[:200]}"
 
-TOOL_SYS = ("\n\nYou have read-only tools. Use web_search for anything current or factual you are unsure of, then answer "
+TOOL_SYS = ("\n\nYou CAN open web pages (read_page) and search the web (web_search); never say you cannot visit URLs or browse. "
+            "You have read-only tools. Use web_search for anything current or factual you are unsure of, then answer "
             "with inline citations like [1] that refer to the numbered sources. Never invent URLs or sources. "
             "You cannot trade, move funds, sign, or change servers; paper trading only. "
             "Use the calc tool for any arithmetic, percentage or return instead of computing it yourself. " + GG.RULE)
@@ -739,6 +741,11 @@ def desk_only(messages):
     return bool(DESK_Q.search(t)) and not WEBISH.search(t) and not TOOLS_ALWAYS
 
 def agent_chat(messages, role, deadline_s=CHAT_DEADLINE_S, model=None):
+    # t390u: a URL or an explicit "search/look up" in the latest user turn is fetched here, deterministically, and the
+    # model answers from the (untrusted-wrapped) page text with one compact call. Own deadline (ARCIS_TOOLS_URL_DEADLINE_S).
+    if WP.wants_prefetch(WP.last_user(messages)):
+        r = WP.answer(messages, sys.modules[__name__], model)
+        if r is not None: return r
     if not TOOLS_ALWAYS and not wants_tools(messages):
         return {"content": "", "skipped": True, "citations": [], "tools_used": [], "ms": 0}
     t0 = time.time()
@@ -899,6 +906,10 @@ class H(BaseHTTPRequestHandler):
                 src = Sources(); txt = read_page(b.get("url"), src, max_chars=int(b.get("max_chars") or 6000))
                 audit(self.role(b), "web.read", b.get("url"))
                 return self.send(200, {"text": txt, "sources": src.items})
+            if method == "POST" and path == "/web/context":   # t390u: fetched page text for a message (chatq fallback path)
+                t0 = time.time(); out = WP.context_for(str(b.get("text") or "")[:4000], sys.modules[__name__])
+                audit(self.role(b), "web.context", out.get("kind") or "none", ms=(time.time() - t0) * 1000)
+                return self.send(200, out)
             if method == "POST" and path == "/web/answer":
                 t0 = time.time(); ans, srcs, tm = web_answer(str(b.get("q") or "")[:400])
                 audit(self.role(b), "web.answer", b.get("q"), ms=(time.time() - t0) * 1000)

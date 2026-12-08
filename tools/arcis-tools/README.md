@@ -10,3 +10,9 @@ t368u additions (additive, PAPER ONLY):
 
 Rollback: `sudo bash /opt/coven-backups/gateway-20261203/rollback.sh`
 Tests: `python3 -m unittest test_gateway_guard`
+
+t390u (2026-12-08): deterministic URL / search prefetch (`web_prefetch.py`). A URL (or explicit "search / look up") in the latest user turn is
+fetched by the gateway (SSRF-guarded: public IPs only, http/https, 15 s, 2 MiB, content-type checked, redirects re-checked), HTML->text,
+~3.2k chars, wrapped as untrusted data, and answered with one compact call; a failed fetch is reported with its reason (no model call).
+`POST /web/context {text}` returns the same block for arcis-chatq's fallback (arcis-task traffic when this gateway is slow/down).
+Install/rollback: `deploy-urlfetch/` (backup in /opt/coven-backups/url-fetch-20261208).
