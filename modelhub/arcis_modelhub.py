@@ -39,6 +39,7 @@ PORT_LO, PORT_HI = int(E("MODELHUB_PORT_LO", "8200")), int(E("MODELHUB_PORT_HI",
 DEFAULT_CTX = int(E("MODELHUB_DEFAULT_CTX", "8192"))
 THREADS = int(E("MODELHUB_THREADS", "4"))
 PINNED = tuple(E("MODELHUB_PINNED", "gpt-oss-20b,qwen3-4b-instruct,qwen3-embedding-0.6b,qwen3-reranker-0.6b,bge-m3,bge-reranker-v2-m3").split(","))
+BG_CPUS = E("MODELHUB_BG_CPUS", "4 5 6 7")   # background CPU lane (HT siblings; CPU 3 stays with chat). Same lane as gpt-oss-20b
 WAKE_BACKEND = {"gpt-oss-20b": 8181}      # wake-proxied: catalog port is the proxy, the unit listens here
 SYSTEMCTL = "/usr/bin/systemctl"
 VISUDO = "/usr/sbin/visudo"
@@ -543,12 +544,13 @@ def register(j, res):
     os.chmod(envp + ".tmp", 0o644); os.replace(envp + ".tmp", envp)
     dd = os.path.join(UNITDIR, f"llama@{name}.service.d"); os.makedirs(dd, exist_ok=True)
     with open(os.path.join(dd, "memory.conf"), "w") as f: f.write(f"[Service]\nMemoryMax={mem_max}G\n")
+    with open(os.path.join(dd, "cpu.conf"), "w") as f: f.write(f"[Service]\n# arcis-modelhub: background lane, same as the other on-demand models (CPU 3 is reserved for chat)\nNice=5\nCPUWeight=100\nCPUAffinity={BG_CPUS}\n")
     entry = {"instance": name, "file": os.path.basename(dests[0]), "files": [os.path.basename(d) for d in dests],
              "source": j["source_url"], "license": j.get("license") or "unknown", "quant": j.get("quant"), "size_gb": size_gb,
              "kind": kind, "role": f"hub-pulled {time.strftime('%Y-%m-%d')} ({shape.get('arch') or 'gguf'})", "port": port, "ctx": ctx,
              "memory_max_gb": mem_max, "verified": False, "pp512_tps": None, "tg128_tps": None, "chat_prompt_tps": None,
              "chat_gen_tps": None, "peak_rss_gb": peak, "load_s": None, "embed_dim": None,
-             "note": "pulled on demand by arcis-modelhub; peak RAM is an estimate until measured", "hub": True,
+             "note": "pulled on demand by arcis-modelhub; peak RAM is an estimate until measured", "hub": True, "admin_only": True,
              "hub_pulled_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "hub_by": j.get("by"), "sha256": res.get("sha256"),
              "arch": shape.get("arch"), "train_ctx": shape.get("train_ctx"), "kv_gb": kv}
     catalog_write(lambda models: models.append(entry))
@@ -656,7 +658,8 @@ def models_view():
                     "port": m.get("port"), "ctx": m.get("ctx"), "peak_rss_gb": m.get("peak_rss_gb"), "state": s,
                     "running": s in ("active", "activating"), "healthy": healthy(real_port(m)) if s == "active" else False,
                     "pinned": i in PINNED, "hub": bool(m.get("hub")), "source": m.get("source"), "license": m.get("license"),
-                    "fits_now": s in ("active", "activating") or (avail - peak >= HEADROOM_GB), "role": m.get("role")})
+                    "fits_now": s in ("active", "activating") or (avail - peak >= HEADROOM_GB), "role": m.get("role"),
+                    "admin_only": bool(m.get("admin_only")), "alias": m.get("alias"), "gen_tps": m.get("chat_gen_tps"), "load_s": m.get("load_s")})
     return {"models": out, "mem_available_gb": round(avail, 1), "headroom_gb": HEADROOM_GB, "disk_free_gb": round(disk_free_gb(), 1),
             "hf_token": bool(hf_token()), "hf_token_path": HF_TOKEN_FILES[0], "pinned": list(PINNED)}
 
@@ -719,6 +722,54 @@ def do_delete(b, by):
     write_sudoers(); subprocess.run([SYSTEMCTL, "daemon-reload"], timeout=60)
     log("deleted", name, "by", by)
     return {"status": "deleted", "name": name, "files": files}
+
+EDIT_FIELDS = {"peak_rss_gb": float, "memory_max_gb": int, "ctx": int, "verified": bool, "note": str, "role": str, "admin_only": bool,
+               "alias": str, "load_s": float, "chat_gen_tps": float, "chat_prompt_tps": float, "pp512_tps": float, "tg128_tps": float, "license": str}
+def do_edit(b, by):
+    """Change catalog metadata of a hub-pulled model (and keep env CTX / memory drop-in in step). Stopped models only for ctx/memory."""
+    name = str(b.get("name") or ""); m = cat_map().get(name)
+    if not m: raise ValueError(f"not in the catalog: {name}")
+    if not m.get("hub"): raise ValueError(f"{name} was not pulled by the model manager; edit refused")
+    upd = {}
+    for k, t in EDIT_FIELDS.items():
+        if k in b:
+            v = b[k]
+            if t is bool: v = bool(v)
+            elif t is str: v = str(v)[:300]
+            else: v = t(v)
+            upd[k] = v
+    if "alias" in upd and upd["alias"] and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,39}", upd["alias"]): raise ValueError("bad alias")
+    if ("ctx" in upd or "memory_max_gb" in upd) and unit_states([name])[name] in ("active", "activating"): raise ValueError(f"stop {name} before changing ctx/memory")
+    if "ctx" in upd and not (512 <= upd["ctx"] <= 131072): raise ValueError("ctx must be 512-131072")
+    if "ctx" in upd:
+        p = os.path.join(ENVDIR, name + ".env"); txt = open(p).read()
+        txt = re.sub(r"(?m)^CTX=.*$", f"CTX={upd['ctx']}", txt); open(p, "w").write(txt)
+    if "memory_max_gb" in upd:
+        with open(os.path.join(UNITDIR, f"llama@{name}.service.d", "memory.conf"), "w") as f: f.write(f"[Service]\nMemoryMax={upd['memory_max_gb']}G\n")
+    def mut(models):
+        for x in models:
+            if x.get("instance") == name: x.update(upd)
+    catalog_write(mut)
+    if "ctx" in upd or "memory_max_gb" in upd: subprocess.run([SYSTEMCTL, "daemon-reload"], timeout=60)
+    log("edited", name, sorted(upd), "by", by)
+    return {"status": "edited", "name": name, "changed": sorted(upd)}
+
+def do_rename(b, by):
+    old = str(b.get("name") or ""); new = str(b.get("new_name") or ""); m = cat_map().get(old)
+    if not m: raise ValueError(f"not in the catalog: {old}")
+    if not m.get("hub"): raise ValueError(f"{old} was not pulled by the model manager; rename refused")
+    if not NAME_RE.match(new): raise ValueError("new name must be 2-40 chars of a-z 0-9 . _ -")
+    if new in cat_map() or os.path.exists(os.path.join(ENVDIR, new + ".env")): raise ValueError(f"{new} already exists")
+    if unit_states([old])[old] in ("active", "activating"): raise ValueError(f"stop {old} first")
+    os.rename(os.path.join(ENVDIR, old + ".env"), os.path.join(ENVDIR, new + ".env"))
+    od, nd = os.path.join(UNITDIR, f"llama@{old}.service.d"), os.path.join(UNITDIR, f"llama@{new}.service.d")
+    if os.path.isdir(od): os.rename(od, nd)
+    def mut(models):
+        for x in models:
+            if x.get("instance") == old: x["instance"] = new
+    catalog_write(mut); write_sudoers(); subprocess.run([SYSTEMCTL, "daemon-reload"], timeout=60)
+    log("renamed", old, "->", new, "by", by)
+    return {"status": "renamed", "name": old, "new_name": new}
 
 def do_chat(b):
     name = str(b.get("name") or ""); m = cat_map().get(name)
@@ -819,6 +870,8 @@ class H(BaseHTTPRequestHandler):
                 if p == "/start": return self.j(200, do_start(b, by))
                 if p == "/stop": return self.j(200, do_stop(b, by))
                 if p == "/delete": return self.j(200, do_delete(b, by))
+                if p == "/rename": return self.j(200, do_rename(b, by))
+                if p == "/edit": return self.j(200, do_edit(b, by))
                 if p == "/chat": return self.j(200, do_chat(b))
             return self.j(404, {"error": "unknown route"})
         except ValueError as e: return self.j(400, {"error": str(e)})

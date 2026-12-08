@@ -18,6 +18,7 @@ HELP = """**/model commands** (admin only; runs on this server's CPU)
 - `/model run <name> [stop=a,b] [force]` start (refused if it won't fit; names what to stop)
 - `/model stop <name>` stop; `/model test <name> <prompt>` quick direct chat
 - `/model use <name>` chat with it in this conversation (`/model use auto` to go back)
+- `/model rename <name> <new-name>` (model must be stopped)
 - `/model delete <name> confirm` remove a model pulled here
 Gated repos: accept the license on huggingface.co and put a read token in /opt/coven/secrets/hf_token (root-only)."""
 
@@ -140,6 +141,10 @@ def handle(text, client, by="api"):
         if "confirm" not in flags: return {"text": f"This deletes **{pos[0]}**'s file(s), env file, unit drop-in and catalog entry. Repeat with `confirm`: `/model delete {pos[0]} confirm`", "use": None}
         code, j = C("POST", "/delete", {"name": pos[0], "confirm": True})
         return {"text": (f"🗑️ **{j['name']}** deleted ({', '.join(j.get('files') or [])})." if code == 200 else _err(code, j)), "use": None}
+    if cmd == "rename":
+        if len(pos) != 2: return {"text": "Usage: `/model rename <name> <new-name>`", "use": None}
+        code, j = C("POST", "/rename", {"name": pos[0], "new_name": pos[1]})
+        return {"text": (f"✏️ **{pos[0]}** is now **{pos[1]}**." if code == 200 else _err(code, j)), "use": None}
     if cmd in ("test", "chat", "ask"):
         if len(pos) < 1: return {"text": "Usage: `/model test <name> <prompt>`", "use": None}
         prompt = " ".join(pos[1:]) or "Say hello in one short sentence."

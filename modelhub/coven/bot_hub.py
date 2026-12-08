@@ -8,7 +8,7 @@
 Additive: wraps the existing send/hearth routes by name; everything else is untouched. Disable with
 COVEN_BOT_MODELHUB=0.
 """
-import json, os, time
+import json, os, threading, time
 import modelhub_cmd as Cmd
 
 G = None
@@ -50,6 +50,14 @@ ROUTES = {
     ("POST", "admin/hub/stop"): _post("/stop"), ("POST", "admin/hub/delete"): _post("/delete"),
     ("POST", "admin/hub/chat"): _post("/chat", 58),
 }
+
+_TL = threading.local()   # role of the request being served (set around every route)
+
+def _restricted():
+    try: return {m["instance"] for m in G["catalog"]() if m.get("admin_only")}
+    except Exception: return set()
+
+def _member(): return getattr(_TL, "role", None) not in (None, "admin")
 
 class _Cached:
     """Let a wrapped route read the JSON body again after we peeked at it."""
@@ -110,5 +118,27 @@ def install(g):
             return fn
         R[key] = wrap()
     R.update(ROUTES)
+    # admin_only models (everything pulled with the model manager) are invisible and unusable for members: hidden from
+    # the model list, refused by chat / new-conversation / routine / helper model checks (valid_model), whatever the route.
+    o_models = R.get(("GET", "models"))
+    if o_models:
+        def r_models_f(h, user, q):
+            code, j = o_models(h, user, q)
+            if getattr(h, "role", "member") != "admin" and isinstance(j, dict) and j.get("models"):
+                hide = _restricted(); j = dict(j, models=[m for m in j["models"] if m.get("instance") not in hide])
+            return code, j
+        R[("GET", "models")] = r_models_f
+    o_vm = g["valid_model"]
+    def valid_model(name, kind=None):
+        if _member() and name in _restricted(): return False
+        return o_vm(name, kind)
+    g["valid_model"] = valid_model
+    def with_role(fn):
+        def w(h, user, q):
+            _TL.role = getattr(h, "role", "member")
+            try: return fn(h, user, q)
+            finally: _TL.role = None
+        return w
+    for k in list(R): R[k] = with_role(R[k])
     print("bot_hub: installed (/model chat commands + bot/admin/hub/*)", flush=True)
     return True
