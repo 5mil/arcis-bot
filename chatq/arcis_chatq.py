@@ -43,7 +43,35 @@ THINK_STYLE = {"gpt-oss-20b": "effort", "glm-4.7-flash": "toggle", "qwen3.5-35b-
                "qwen3.5-9b": "toggle", "qwen3.5-4b": "toggle", "qwen3-4b-instruct": "none",
                "qwen3-30b-a3b-instruct": "none", "inkling-2-mini": "effort"}
 UA = "arcis-chatq/1 (loopback)"
+
+# t377u: yield the CPU/RAM to a running improve coder job: no keep-warm pings and no cold model loads while it runs.
+# CHATQ_YIELD_TO_IMPROVE=0 turns this off.
+YIELD_TO_IMPROVE = E("CHATQ_YIELD_TO_IMPROVE", "1") != "0"
+_IMP = {"t": 0.0, "v": False}
+# t389u: Arcis Bot / Discord traffic (model arcis-task, set CHATQ_YIELD_EXEMPT_MODELS) is exempt from the
+# yield: it may still wake a cold model when RAM allows (the RAM checks stay). Chat now outranks improve on CPU
+# (reserved chat lane, improve on SCHED_IDLE), so the small model also stays warm during improve unless
+# CHATQ_KEEPWARM_YIELD=1.
+YIELD_EXEMPT_MODELS = {m.strip() for m in E("CHATQ_YIELD_EXEMPT_MODELS", "arcis-task").split(",") if m.strip()}
+KEEPWARM_YIELD = E("CHATQ_KEEPWARM_YIELD", "0") == "1"
+_YTL = threading.local()
+def improve_busy():
+    if not YIELD_TO_IMPROVE: return False
+    if getattr(_YTL, "exempt", False): return False
+    if time.time() - _IMP["t"] < 15: return _IMP["v"]
+    try:
+        import subprocess
+        v = subprocess.run(["systemctl", "is-active", "--quiet", "coven-improve-coder.service"], timeout=3).returncode == 0
+    except Exception:
+        v = False
+    _IMP.update(t=time.time(), v=v)
+    return v
+
 VERSION = "1.0"
+try:
+    import chatq_modelhub as _MH   # 2026-12-07: `/model ...` commands -> arcis-modelhub (127.0.0.1:8157); CHATQ_MODELHUB=0 disables
+except Exception as _mh_e:
+    _MH = None; print(f"arcis-chatq: modelhub hook off ({_mh_e.__class__.__name__}: {_mh_e})", flush=True)
 
 def now(): return time.time()
 def est_tokens(s): return int(len(s or "") / 3.6) + 1
@@ -148,7 +176,9 @@ def open_chat(payload, timeout=900):
         except urllib.error.HTTPError as e:
             detail = e.read(2000).decode("utf-8", "replace")
             err = Upstream(e.code, f"{base}: HTTP {e.code} {detail[:300]}")
-            if e.code < 500: raise err          # a 4xx is the request's fault; do not retry elsewhere
+            if e.code < 500 and not (e.code == 404 and base == ENGINE and "model_not_found" in detail):
+                raise err          # a 4xx is the request's fault; do not retry elsewhere
+            # 2026-12-07: a model pulled by arcis-modelhub after the engine started is not in the engine's catalog yet -> its own port
         except Exception as e:
             err = Upstream(502, f"{base}: {e.__class__.__name__}: {e}")
     raise err or Upstream(502, "no upstream")
@@ -187,6 +217,8 @@ def _decide_chat(model, messages, think="auto"):
     if not want_big:
         r.update(model=SMALL, tier="small"); return r
     warm = big_warm()
+    if not warm and think != "on" and improve_busy():
+        r.update(model=SMALL, tier="small", note=f"improve job running; not waking {BIG}"); return r
     if not warm and think != "on":
         if c["score"] < COLD_HARD_AT:
             r.update(model=SMALL, tier="small", note=f"borderline ({c['score']}) and {BIG} is cold; answered fast"); return r
@@ -289,7 +321,7 @@ def pick_for_task(task, text=None):
         if inst_running(inst):
             if inst_busy(inst): warm_busy = warm_busy or (rank, inst)
             else: warm_idle = warm_idle or (rank, inst)
-        elif cold is None and inst_loadable(inst): cold = (rank, inst)
+        elif cold is None and inst_loadable(inst) and not improve_busy(): cold = (rank, inst)
     if warm_idle and cold and task in COLD_OK and cold[0] < warm_idle[0] and (task != "code" or heavy_code(text)): pick, how = cold[1], "cold-load specialist"
     elif warm_idle: pick, how = warm_idle[1], "warm"
     elif cold: pick, how = cold[1], "loadable"
@@ -738,6 +770,11 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(msgs, list) or not msgs: return self.j(400, {"error": {"message": "messages required"}})
         opts = b.pop("arcis", None) or {}
         model = b.get("model") or "arcis-auto"
+        _YTL.exempt = model in YIELD_EXEMPT_MODELS
+        if _MH is not None and _MH.intercept(self, b, msgs, opts, chunk): return None   # /model command answered
+        if _MH is not None and model in AUTO_MODELS:                                     # `/model use <name>` pin
+            _pin = _MH.sticky(opts.get("key"))
+            if _pin and _pin in catalog(): model = _pin
         auto = model in AUTO_MODELS
         t0 = now()
         if auto:
@@ -871,6 +908,7 @@ def keepwarm_loop():
         time.sleep(max(60, KEEPWARM_S // 2))
         try:
             if STATS_LAST["t"] and now() - STATS_LAST["t"] < KEEPWARM_S: continue
+            if KEEPWARM_YIELD and improve_busy(): continue
             if inst_busy(SMALL) or not inst_running(SMALL): continue
             complete(SMALL, [{"role": "user", "content": "ok"}], max_tokens=1, think="off", timeout=60)
             STATS_LAST["t"] = now()

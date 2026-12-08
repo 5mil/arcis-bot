@@ -1,0 +1,46 @@
+# t389u: brain side of the split Discord bot. The Zig front door (arcis-discord-gw, old VPS) forwards DMs and
+# @mentions here over the restricted arcistunnel SSH forward (old 127.0.0.1:18152 -> here 127.0.0.1:8152).
+# Same rules as bridge.py (imports it); talks only to arcis-botd on loopback. No Discord token here.
+[Unit]
+Description=Arcis Discord brain API (127.0.0.1:8152; rules from bridge.py, answers via arcis-botd)
+After=network.target arcis-bot.service
+Wants=arcis-bot.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=arcis-bridge
+Group=arcis-apps
+Environment=ARCIS_BRAIN_PORT=8152
+Environment=ARCIS_BRAIN_CHAT_TIMEOUT=900
+Environment=ARCIS_BRAIN_CONCURRENCY=2
+Environment=ARCIS_BRIDGE_DIR=/opt/arcis/discord-bridge
+Environment=ARCIS_BOTD=http://127.0.0.1:8130
+Environment=ARCIS_DISCORD_LINKS=/var/lib/arcis-discord-links/links.json
+Environment=ARCIS_DISCORD_ADMIN_USERS=fivemil_
+Environment=ARCIS_DISCORD_ADMIN_NAMES=fivemil_
+Environment=ARCIS_DISCORD_FORWARD_INBOX=1
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=gwkey:/opt/coven/secrets/discord-bridge/gw.key
+Environment=ARCIS_BRAIN_KEY_FILE=%d/gwkey
+BindPaths=/opt/coven/data/discord-bridge:/var/lib/arcis-discord-links
+ExecStart=/usr/bin/python3 /opt/arcis/discord-bridge/brain_api.py
+Restart=always
+RestartSec=3
+UMask=0007
+Nice=0
+CPUWeight=400
+OOMScoreAdjust=-500
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/arcis/discord-bridge
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
