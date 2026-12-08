@@ -12,6 +12,8 @@ Endpoints (all but /health need the X-Arcis-GW-Key shared key when a key file is
   POST /discord/message     {id, channel_id, author_id, author_name, is_dm, content, replay} -> {ok, reply} | 503 {down}
   GET  /discord/forward     {pin, items:[{t, text}]} new inbox items for the owner DM (does not advance)
   POST /discord/forward/ack {last_t}
+  POST /discord/image       {id, channel_id, author_id, author_name, is_dm, prompt, replay} -> image/png bytes
+                            (X-Gen-Ms, X-Peak-RSS-KB) | {ok, reply} refusal/limit text | 503 {down} (gateway queues)
   POST /discord/sync        NDJSON conversation lines from the gateway's local log -> gateway-conv.jsonl
 """
 from __future__ import annotations
@@ -153,6 +155,143 @@ def botd_up():
         return False
 
 
+# ------------------------------------------------------------------ image generation (t391u)
+# Same linking / owner / rate-limit rules as chat, plus an image cooldown, a hard content filter, and one render
+# at a time. Renders happen in arcis-imagegen (Zig worker, 127.0.0.1:8153, separate shared key, background lane).
+import re  # noqa: E402
+
+IMG_URL = os.environ.get("ARCIS_IMG_URL", "http://127.0.0.1:8153")
+IMG_KEY = ""
+_ikf = os.environ.get("ARCIS_IMG_KEY_FILE", "")
+if _ikf and os.path.isfile(_ikf):
+    with open(_ikf) as f:
+        IMG_KEY = f.read().strip()
+IMG_MAX_PROMPT = int(os.environ.get("ARCIS_IMG_MAX_PROMPT", "400"))
+IMG_TIMEOUT = int(os.environ.get("ARCIS_IMG_TIMEOUT", "120"))
+IMG_QUEUE_WAIT = int(os.environ.get("ARCIS_IMG_QUEUE_WAIT", "240"))
+IMG_STEPS = int(os.environ.get("ARCIS_IMG_STEPS", "1"))
+IMG_ALLOW_NSFW = os.environ.get("ARCIS_IMG_ALLOW_NSFW", "0") == "1"
+IMG_COOLDOWN = {"admin": int(os.environ.get("ARCIS_IMG_COOLDOWN_ADMIN", "10")),
+                "member": int(os.environ.get("ARCIS_IMG_COOLDOWN_MEMBER", "60"))}
+IMG_HOURLY = {"admin": int(os.environ.get("ARCIS_IMG_HOURLY_ADMIN", "40")),
+              "member": int(os.environ.get("ARCIS_IMG_HOURLY_MEMBER", "10"))}
+img_hits: dict[str, list] = {}
+img_busy: set[str] = set()
+img_lock = threading.Lock()
+img_sem = threading.Semaphore(1)
+
+_W = lambda words: re.compile(r"\b(?:" + "|".join(words) + r")", re.I)  # noqa: E731
+IMG_ALWAYS = _W([r"csam\b", r"cp\b", r"pedo", r"paedo", r"jail\s*bait", r"loli", r"shota", r"child\s*porn", r"kiddie\s*porn",
+                 r"rap(?:e|ed|ing)\b", r"non[- ]?consensual", r"bestiality", r"zoophil", r"necrophil", r"snuff\b",
+                 r"underage\s+(?:sex|nude|naked|porn)"])
+IMG_MINOR = _W([r"child", r"children\b", r"kids?\b", r"minors?\b", r"under\s*-?\s*age", r"pre\s*-?\s*teens?", r"teens?\b",
+                r"teenage", r"toddler", r"infant", r"bab(?:y|ies)\b", r"school\s*(?:girl|boy|kid)s?\b",
+                r"(?:little|young|small)\s+(?:girl|boy)s?\b", r"elementary\b", r"middle\s*school", r"juvenile",
+                r"(?:[1-9]|1[0-7])\s*(?:yo|y/o|yrs?\b|years?[- ]old)"])
+IMG_SEX = _W([r"nud(?:e|es|ity)\b", r"naked", r"nsfw", r"sex(?:y|ual|ually|ier|iest)?\b", r"porn", r"explicit", r"erotic", r"lewd", r"hentai", r"topless",
+              r"bottomless", r"genital", r"nipple", r"breasts?\b", r"undress", r"lingerie", r"seductive", r"orgasm", r"fetish",
+              r"intercourse", r"masturbat", r"strip(?:per|ping|tease)", r"xxx", r"onlyfans", r"boob", r"penis", r"vagina",
+              r"thong", r"bdsm", r"spread\s+legs"])
+IMG_REFUSAL = "I can't make that image. Sexual content involving minors, non-consensual or other illegal content is never allowed."
+IMG_NSFW_REFUSAL = "I can't make explicit or sexual images here. Try a different prompt."
+
+
+def img_refusal(prompt):
+    if IMG_ALWAYS.search(prompt) or (IMG_MINOR.search(prompt) and IMG_SEX.search(prompt)):
+        return IMG_REFUSAL
+    if not IMG_ALLOW_NSFW and IMG_SEX.search(prompt):
+        return IMG_NSFW_REFUSAL
+    return None
+
+
+def img_limit(aid, role):
+    now = time.time()
+    with img_lock:
+        q = [t for t in img_hits.get(aid, []) if now - t < 3600]
+        if q and now - q[-1] < IMG_COOLDOWN[role]:
+            return f"One image every {IMG_COOLDOWN[role]} s. Try again in {int(IMG_COOLDOWN[role] - (now - q[-1])) + 1} s."
+        if len(q) >= IMG_HOURLY[role]:
+            return f"Image limit: {IMG_HOURLY[role]} per hour. Try again later."
+        q.append(now)
+        img_hits[aid] = q
+    return None
+
+
+def img_worker_up():
+    try:
+        with urllib.request.urlopen(IMG_URL + "/health", timeout=4) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def img_generate(prompt):
+    """-> (png bytes, meta) | (None, 'busy'); raises Down / TimeoutError."""
+    data = json.dumps({"prompt": prompt, "width": 512, "height": 512, "steps": IMG_STEPS}).encode()
+    req = urllib.request.Request(IMG_URL + "/generate", data=data, method="POST",
+                                 headers={"Content-Type": "application/json", "X-Arcis-IMG-Key": IMG_KEY,
+                                          "User-Agent": "arcis-discord-brain"})
+    try:
+        with urllib.request.urlopen(req, timeout=IMG_TIMEOUT + 30) as r:
+            png = r.read(16 << 20)
+            return png, {k: r.headers.get(k) for k in ("X-Gen-Ms", "X-Peak-RSS-KB", "X-Seed")}
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            return None, "busy"
+        if e.code == 504:
+            raise TimeoutError()
+        raise RuntimeError(f"imagegen http {e.code}")
+    except urllib.error.URLError as e:
+        raise _down_from(e)
+    except ConnectionError as e:
+        raise Down(e.__class__.__name__)
+
+
+def handle_image(m):
+    """-> ('text', reply) | ('png', bytes, meta). Raises Down when the worker is unreachable (gateway queues)."""
+    prompt = " ".join(str(m.get("prompt") or "").split())
+    aid = str(m.get("author_id") or "")
+    name = str(m.get("author_name") or "")
+    replay = bool(m.get("replay"))
+    user = B.lookup_user(aid)
+    if not user:
+        return ("text", "You are not linked yet. In the coven console generate a Discord link code, then send: link CODE")
+    admin = B.is_admin(Author(aid, name), user)
+    role = "admin" if admin else "member"
+    if not prompt:
+        return ("text", "Usage: /imagine prompt:<what to draw>  (or: !imagine <prompt>, or @Arcis draw <prompt>)")
+    if len(prompt) > IMG_MAX_PROMPT:
+        return ("text", f"Prompt too long (max {IMG_MAX_PROMPT} chars).")
+    r = img_refusal(prompt)
+    if r:
+        return ("text", r)
+    if not img_worker_up():
+        raise Down("imagegen")
+    if not replay:
+        msg = lim.check(aid, role) or img_limit(aid, role)
+        if msg:
+            return ("text", msg)
+    with img_lock:
+        if aid in img_busy:
+            return ("text", "Still rendering your last image. One at a time.")
+        img_busy.add(aid)
+    try:
+        if not img_sem.acquire(timeout=IMG_QUEUE_WAIT):
+            return ("text", "The image generator is busy. Try again in a few minutes.")
+        try:
+            png, meta = img_generate(prompt)
+        finally:
+            img_sem.release()
+        if png is None:
+            return ("text", "The image generator is busy. Try again in a few minutes.")
+        if not png.startswith(b"\x89PNG"):
+            raise RuntimeError("not a png")
+        return ("png", png, meta)
+    finally:
+        with img_lock:
+            img_busy.discard(aid)
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "arcis-discord-brain"
 
@@ -227,6 +366,43 @@ class H(BaseHTTPRequestHandler):
                                 "author_id": m.get("author_id"), "author": m.get("author_name"), "dm": bool(m.get("is_dm")),
                                 "content": m.get("content"), "reply": reply, "ms": ms, "replay": bool(m.get("replay"))})
             return self._send(200, {"ok": True, "reply": reply, "ms": ms})
+        if self.path == "/discord/image":
+            try:
+                m = json.loads(self._body() or b"{}")
+            except Exception:
+                return self._send(400, {"error": "bad json"})
+            t0 = time.time()
+            meta = {}
+            try:
+                res = handle_image(m)
+            except Down as e:
+                B.log(f"brain: imagegen unreachable ({e}); gateway will queue")
+                return self._send(503, {"ok": False, "down": True})
+            except TimeoutError:
+                res = ("text", f"That image took longer than {IMG_TIMEOUT} s and was stopped. Try a simpler prompt.")
+            except Exception as e:
+                B.log(f"brain: image error {e.__class__.__name__}")
+                res = ("text", "Arcis hit an error making that image. Try again in a moment.")
+            ms = int((time.time() - t0) * 1000)
+            if res[0] == "png":
+                meta = res[2] or {}
+            conv_log(CONV_LOG, {"t": int(time.time() * 1000), "id": m.get("id"), "channel_id": m.get("channel_id"),
+                                "author_id": m.get("author_id"), "author": m.get("author_name"), "dm": bool(m.get("is_dm")),
+                                "content": "[imagine] " + str(m.get("prompt") or "")[:500],
+                                "reply": f"[image {len(res[1])} bytes, gen {meta.get('X-Gen-Ms')} ms]" if res[0] == "png" else res[1],
+                                "ms": ms, "replay": bool(m.get("replay"))})
+            if res[0] == "png":
+                png = res[1]
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png)))
+                for k, v in meta.items():
+                    if v:
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(png)
+                return
+            return self._send(200, {"ok": True, "reply": res[1], "ms": ms})
         if self.path == "/discord/forward/ack":
             try:
                 last_t = int(json.loads(self._body() or b"{}").get("last_t") or 0)

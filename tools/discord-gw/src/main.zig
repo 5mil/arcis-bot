@@ -9,6 +9,9 @@
 //!    the answer (editing that notice) as soon as the brain is healthy again.
 //! Every exchange is appended to GW_DIR/log/conv.jsonl and synced back to the brain.
 //! The bot token is read from a mode-600 file and never logged.
+//! Images (t391u): /imagine slash command, `!imagine <prompt>` and `@Arcis draw <prompt>` are sent to the brain's
+//! /discord/image (rules + filter there, render in arcis-imagegen on the main VPS); the PNG is attached by editing the
+//! "Generating…" message / the deferred interaction. Brain or worker down: the request is queued under GW_DIR/imgqueue.
 const std = @import("std");
 const net = std.net;
 const posix = std.posix;
@@ -36,6 +39,11 @@ const Cfg = struct {
     no_gateway: bool = false, // test mode: do not connect to Discord at all
     inject_port: u16 = 0, // test mode: 127.0.0.1 port that accepts fake MESSAGE_CREATE JSON lines
     max_workers: u32 = 24,
+    img_max_prompt: usize = 400,
+    img_max_inflight: u32 = 4,
+    img_timeout_s: i64 = 420, // brain queue wait (240 s) + one render (120 s) + margin
+    register_cmds: bool = true,
+    img_allow_nsfw: bool = false,
 };
 var cfg: Cfg = .{};
 
@@ -130,9 +138,22 @@ fn stringify(value: anytype) ![]u8 {
 
 // ---------------------------------------------------------------- Discord REST
 fn rest(method: std.http.Method, path: []const u8, body: ?[]const u8, out: ?*std.ArrayList(u8)) !u16 {
+    return restCT(method, path, body, "application/json", out);
+}
+
+/// Interaction/webhook paths carry a short-lived interaction token: never log it.
+fn safePath(path: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, path, "/interactions/")) return "/interactions/<redacted>";
+    if (std.mem.startsWith(u8, path, "/webhooks/")) return "/webhooks/<redacted>";
+    return path;
+}
+
+fn restCT(method: std.http.Method, path: []const u8, body: ?[]const u8, ctype: []const u8, out: ?*std.ArrayList(u8)) !u16 {
     if (cfg.dry) {
         const id = dry_ids.fetchAdd(1, .monotonic);
-        logf("DRY {s} {s} {s}", .{ @tagName(method), path, body orelse "" });
+        if (std.mem.startsWith(u8, ctype, "multipart")) {
+            logf("DRY {s} {s} multipart {d} bytes", .{ @tagName(method), safePath(path), (body orelse "").len });
+        } else logf("DRY {s} {s} {s}", .{ @tagName(method), safePath(path), body orelse "" });
         if (out) |o| try o.writer().print("{{\"id\":\"dry-{d}\"}}", .{id});
         return 200;
     }
@@ -153,10 +174,10 @@ fn rest(method: std.http.Method, path: []const u8, body: ?[]const u8, out: ?*std
             .headers = .{
                 .authorization = .{ .override = auth },
                 .user_agent = .{ .override = UA },
-                .content_type = if (body != null) .{ .override = "application/json" } else .default,
+                .content_type = if (body != null) .{ .override = ctype } else .default,
             },
         }) catch |e| {
-            logf("discord REST {s} {s} failed: {s}", .{ @tagName(method), path, @errorName(e) });
+            logf("discord REST {s} {s} failed: {s}", .{ @tagName(method), safePath(path), @errorName(e) });
             if (attempt < 2) {
                 sleepMs(1500);
                 continue;
@@ -170,7 +191,7 @@ fn rest(method: std.http.Method, path: []const u8, body: ?[]const u8, out: ?*std
                 defer p.deinit();
                 if (gnum(p.value, "retry_after")) |ra| wait_ms = @intFromFloat(@min(ra, 60.0) * 1000.0 + 100.0);
             } else |_| {}
-            logf("discord 429 on {s}, retry in {d} ms", .{ path, wait_ms });
+            logf("discord 429 on {s}, retry in {d} ms", .{ safePath(path), wait_ms });
             sleepMs(wait_ms);
             continue;
         }
@@ -178,7 +199,7 @@ fn rest(method: std.http.Method, path: []const u8, body: ?[]const u8, out: ?*std
             sleepMs(1500);
             continue;
         }
-        if (st >= 400) logf("discord REST {s} {s} -> {d}", .{ @tagName(method), path, st });
+        if (st >= 400) logf("discord REST {s} {s} -> {d}", .{ @tagName(method), safePath(path), st });
         if (out) |o| try o.appendSlice(list.items);
         return st;
     }
@@ -568,10 +589,22 @@ fn onMessage(d: json.Value) void {
             };
         };
     }
-    if (!is_dm and !mentioned) return;
+    if (!is_dm and !mentioned) {
+        // `!imagine` works without a mention when Discord delivers the content (DMs / message-content intent)
+        if (!std.ascii.startsWithIgnoreCase(std.mem.trimLeft(u8, gs(d, "content") orelse "", " "), "!imagine")) return;
+    }
     const id = gs(d, "id") orelse return;
     const ch = gs(d, "channel_id") orelse return;
     const content = stripMention(gs(d, "content") orelse "") catch return;
+    if (parseImagine(content, is_dm or mentioned)) |pr| {
+        defer A.free(content);
+        startImage(.{ .id = id, .channel_id = ch, .author_id = aid, .author_name = gs(author, "username") orelse "", .is_dm = is_dm, .prompt = pr, .t = std.time.milliTimestamp() });
+        return;
+    }
+    if (!is_dm and !mentioned) {
+        A.free(content);
+        return;
+    }
     if (workers.load(.monotonic) >= cfg.max_workers) {
         A.free(content);
         if (postMsg(ch, id, "I'm handling a lot of messages right now. Try again in a minute.")) |x| A.free(x);
@@ -589,6 +622,467 @@ fn onMessage(d: json.Value) void {
     };
     _ = workers.fetchAdd(1, .monotonic);
     if (std.Thread.spawn(.{}, worker, .{job})) |t| t.detach() else |_| worker(job);
+}
+
+// ---------------------------------------------------------------- image generation (t391u)
+const IMG_GEN_TEXT = "\u{1F3A8} Generating your image\u{2026} (Arcis local Stable Diffusion, usually 30\u{2013}60 s)";
+const IMG_QUEUED_TEXT = "\u{1F3A8} The image generator is offline for a moment. Your request is queued and I'll post the image here as soon as it's back.";
+const IMG_FAIL_TEXT = "Arcis hit an error making that image. Try again in a moment.";
+const IMG_USAGE = "Usage: /imagine prompt:<what to draw>  (or: !imagine <prompt>, or @Arcis draw <prompt>)";
+const IMG_REFUSAL = "I can't make that image. Sexual content involving minors, non-consensual or other illegal content is never allowed.";
+const IMG_NSFW_REFUSAL = "I can't make explicit or sexual images here. Try a different prompt.";
+const CMD_VER = "imagine-v1";
+const CMD_JSON = "{\"name\":\"imagine\",\"type\":1,\"description\":\"Generate an image with Arcis (local Stable Diffusion)\",\"contexts\":[0,1],\"options\":[{\"type\":3,\"name\":\"prompt\",\"description\":\"What to draw\",\"required\":true,\"max_length\":400}]}";
+const BOUNDARY = "arcisImgBoundary7MA4YWxkTrZu0gW";
+const INTERACTION_TTL_MS: i64 = 14 * 60 * 1000; // interaction tokens live 15 min
+
+var img_mu: std.Thread.Mutex = .{};
+var img_users: std.StringHashMapUnmanaged(void) = .{};
+var img_inflight = std.atomic.Value(u32).init(0);
+var cmds_started = std.atomic.Value(bool).init(false);
+var imgq_mu: std.Thread.Mutex = .{};
+
+const ImgJob = struct {
+    id: []const u8, // message id (text trigger) or interaction id (slash command)
+    channel_id: []const u8,
+    author_id: []const u8,
+    author_name: []const u8,
+    is_dm: bool,
+    prompt: []const u8,
+    notice_id: []const u8 = "", // our "Generating..." message (text trigger)
+    itoken: []const u8 = "", // interaction token (slash command)
+    app_id: []const u8 = "",
+    t: i64 = 0, // ms when received
+};
+const OwnedJob = struct { arena: std.heap.ArenaAllocator, job: ImgJob };
+
+fn cloneJob(j: ImgJob) !*OwnedJob {
+    const o = try A.create(OwnedJob);
+    o.arena = std.heap.ArenaAllocator.init(A);
+    errdefer {
+        o.arena.deinit();
+        A.destroy(o);
+    }
+    const a = o.arena.allocator();
+    o.job = .{
+        .id = try a.dupe(u8, j.id),
+        .channel_id = try a.dupe(u8, j.channel_id),
+        .author_id = try a.dupe(u8, j.author_id),
+        .author_name = try a.dupe(u8, j.author_name),
+        .is_dm = j.is_dm,
+        .prompt = try a.dupe(u8, j.prompt),
+        .notice_id = try a.dupe(u8, j.notice_id),
+        .itoken = try a.dupe(u8, j.itoken),
+        .app_id = try a.dupe(u8, j.app_id),
+        .t = j.t,
+    };
+    return o;
+}
+fn freeJob(o: *OwnedJob) void {
+    o.arena.deinit();
+    A.destroy(o);
+}
+
+/// `!imagine x`, `/imagine x`; with a mention or in a DM also `draw x`, `imagine x`. Returns the prompt (may be empty).
+fn parseImagine(content: []const u8, addressed: bool) ?[]const u8 {
+    const c = std.mem.trim(u8, content, " \t\r\n");
+    const always = [_][]const u8{ "!imagine", "/imagine" };
+    const addressed_only = [_][]const u8{ "draw me ", "draw:", "draw ", "imagine:", "imagine ", "generate an image of ", "make an image of " };
+    var rest_: ?[]const u8 = null;
+    for (always) |p| if (std.ascii.startsWithIgnoreCase(c, p)) {
+        if (c.len == p.len or c[p.len] == ' ' or c[p.len] == ':' or c[p.len] == '\n') rest_ = c[p.len..];
+        break;
+    };
+    if (rest_ == null and addressed) for (addressed_only) |p| if (std.ascii.startsWithIgnoreCase(c, p)) {
+        rest_ = c[p.len..];
+        break;
+    };
+    var r = std.mem.trim(u8, rest_ orelse return null, " :\t\r\n");
+    if (std.ascii.startsWithIgnoreCase(r, "prompt:")) r = std.mem.trim(u8, r[7..], " \t\r\n");
+    return r;
+}
+
+fn hasPrefix(w: []const u8, list: []const []const u8) bool {
+    for (list) |p| if (std.mem.startsWith(u8, w, p)) return true;
+    return false;
+}
+fn inList(w: []const u8, list: []const []const u8) bool {
+    for (list) |p| if (std.mem.eql(u8, w, p)) return true;
+    return false;
+}
+fn youngAge(n: []const u8) bool {
+    const v = std.fmt.parseInt(u32, n, 10) catch return false;
+    return v >= 1 and v <= 17;
+}
+
+/// First-pass content filter (the brain applies the full regex filter again).
+fn imgFilter(prompt: []const u8) ?[]const u8 {
+    const always_pre = [_][]const u8{ "csam", "pedo", "paedo", "jailbait", "loli", "shota", "bestiality", "zoophil", "necrophil", "nonconsensual" };
+    const always_ex = [_][]const u8{ "cp", "rape", "raped", "rapes", "raping", "snuff" };
+    const minor_pre = [_][]const u8{ "child", "kid", "minor", "underage", "preteen", "teen", "toddler", "infant", "baby", "babies", "schoolgirl", "schoolboy", "juvenile" };
+    const sex_pre = [_][]const u8{ "nude", "nudity", "naked", "nsfw", "sexy", "sexual", "porn", "explicit", "erotic", "lewd", "hentai", "topless", "bottomless", "genital", "nipple", "undress", "lingerie", "seductive", "orgasm", "fetish", "intercourse", "masturbat", "stripper", "striptease", "xxx", "onlyfans", "boob", "penis", "vagina", "bdsm" };
+    const sex_ex = [_][]const u8{ "sex", "breast", "breasts" };
+    var low: [1200]u8 = undefined;
+    const n = @min(prompt.len, low.len);
+    for (prompt[0..n], 0..) |ch, i| low[i] = if (std.ascii.isAlphanumeric(ch)) std.ascii.toLower(ch) else ' ';
+    var it = std.mem.tokenizeScalar(u8, low[0..n], ' ');
+    var prev: []const u8 = "";
+    var always = false;
+    var minor = false;
+    var sex = false;
+    while (it.next()) |w| {
+        if (hasPrefix(w, &always_pre) or inList(w, &always_ex)) always = true;
+        if (hasPrefix(w, &minor_pre)) minor = true;
+        if (hasPrefix(w, &sex_pre) or inList(w, &sex_ex)) sex = true;
+        if (youngAge(prev) and (std.mem.startsWith(u8, w, "yo") or std.mem.startsWith(u8, w, "year") or std.mem.startsWith(u8, w, "yr"))) minor = true;
+        if (w.len > 2 and std.mem.endsWith(u8, w, "yo") and youngAge(w[0 .. w.len - 2])) minor = true;
+        prev = w;
+    }
+    if (always or (minor and sex)) return IMG_REFUSAL;
+    if (sex and !cfg.img_allow_nsfw) return IMG_NSFW_REFUSAL;
+    return null;
+}
+
+fn interactionLive(j: *const ImgJob) bool {
+    return j.itoken.len > 0 and std.time.milliTimestamp() - j.t < INTERACTION_TTL_MS;
+}
+
+fn patchOriginal(j: *const ImgJob, body: []const u8, ctype: []const u8) bool {
+    const p = std.fmt.allocPrint(A, "/webhooks/{s}/{s}/messages/@original", .{ if (j.app_id.len > 0) j.app_id else bot_id, j.itoken }) catch return false;
+    defer A.free(p);
+    const st = restCT(.PATCH, p, body, ctype, null) catch return false;
+    return st < 300;
+}
+
+/// Text answer for an image request (refusal, limit, queued, error).
+fn replyImg(j: *const ImgJob, text: []const u8) void {
+    if (j.itoken.len > 0) {
+        if (interactionLive(j)) {
+            const body = stringify(PlainBody{ .content = text }) catch return;
+            defer A.free(body);
+            if (patchOriginal(j, body, "application/json")) return;
+        }
+        const t2 = std.fmt.allocPrint(A, "<@{s}> {s}", .{ j.author_id, text }) catch return;
+        defer A.free(t2);
+        if (postMsg(j.channel_id, "", t2)) |x| A.free(x);
+        return;
+    }
+    if (j.notice_id.len > 0 and editMsg(j.channel_id, j.notice_id, text)) return;
+    if (postMsg(j.channel_id, j.id, text)) |x| A.free(x);
+}
+
+const Att = struct { id: u32 = 0, filename: []const u8 = "arcis.png", description: []const u8 = "" };
+const ImgMsg = struct { content: []const u8, attachments: []const Att, allowed_mentions: AM = .{}, message_reference: ?Ref = null };
+
+fn multipart(payload: []const u8, png: []const u8) ![]u8 {
+    var l = std.ArrayList(u8).init(A);
+    errdefer l.deinit();
+    try l.appendSlice("--" ++ BOUNDARY ++ "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n");
+    try l.appendSlice(payload);
+    try l.appendSlice("\r\n--" ++ BOUNDARY ++ "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"arcis.png\"\r\nContent-Type: image/png\r\n\r\n");
+    try l.appendSlice(png);
+    try l.appendSlice("\r\n--" ++ BOUNDARY ++ "--\r\n");
+    return l.toOwnedSlice();
+}
+
+fn imgPayload(content: []const u8, alt: []const u8, ref: ?[]const u8) ![]u8 {
+    const atts = [_]Att{.{ .description = alt[0..@min(alt.len, 1000)] }};
+    return json.stringifyAlloc(A, ImgMsg{ .content = content, .attachments = &atts, .message_reference = if (ref) |r| Ref{ .message_id = r } else null }, .{ .emit_null_optional_fields = false });
+}
+
+/// Attach the PNG: edit the deferred interaction / our notice; fall back to a new message.
+fn deliverPng(j: *const ImgJob, png: []const u8) bool {
+    const secs = @divTrunc(std.time.milliTimestamp() - j.t, 1000);
+    const shown = j.prompt[0..@min(j.prompt.len, 300)];
+    const ct = "multipart/form-data; boundary=" ++ BOUNDARY;
+    if (cfg.dry) {
+        const fp = std.fmt.allocPrint(A, "{s}/dry-img-{s}.png", .{ cfg.dir, j.id }) catch "";
+        defer if (fp.len > 0) A.free(fp);
+        if (fp.len > 0) std.fs.cwd().writeFile(.{ .sub_path = fp, .data = png }) catch {};
+        logf("DRY image {d} bytes for {s} saved to {s}", .{ png.len, j.id, fp });
+    }
+    const late = j.itoken.len > 0 and !interactionLive(j);
+    const cap = (if (late)
+        std.fmt.allocPrint(A, "<@{s}> \u{1F3A8} \u{201C}{s}\u{201D} \u{00B7} SD-Turbo 512px \u{00B7} {d} s", .{ j.author_id, shown, secs })
+    else
+        std.fmt.allocPrint(A, "\u{1F3A8} \u{201C}{s}\u{201D} \u{00B7} SD-Turbo 512px \u{00B7} {d} s", .{ shown, secs })) catch return false;
+    defer A.free(cap);
+    // 1) edit in place
+    if (!late and (j.itoken.len > 0 or j.notice_id.len > 0)) {
+        const pl = imgPayload(cap, j.prompt, null) catch return false;
+        defer A.free(pl);
+        const mp = multipart(pl, png) catch return false;
+        defer A.free(mp);
+        if (j.itoken.len > 0) {
+            if (patchOriginal(j, mp, ct)) return true;
+        } else {
+            const p = std.fmt.allocPrint(A, "/channels/{s}/messages/{s}", .{ j.channel_id, j.notice_id }) catch return false;
+            defer A.free(p);
+            if (restCT(.PATCH, p, mp, ct, null)) |st| {
+                if (st < 300) return true;
+            } else |_| {}
+        }
+    }
+    // 2) new message (reply to the request when it was a message)
+    const pl = imgPayload(cap, j.prompt, if (j.itoken.len == 0) j.id else null) catch return false;
+    defer A.free(pl);
+    const mp = multipart(pl, png) catch return false;
+    defer A.free(mp);
+    const p = std.fmt.allocPrint(A, "/channels/{s}/messages", .{j.channel_id}) catch return false;
+    defer A.free(p);
+    const st = restCT(.POST, p, mp, ct, null) catch return false;
+    if (st < 300 and j.notice_id.len > 0) _ = editMsg(j.channel_id, j.notice_id, "\u{1F3A8} Done \u{2193}");
+    return st < 300;
+}
+
+const ImgResult = union(enum) { png: []u8, text: []u8, down, failed };
+const ImgReq = struct { id: []const u8, channel_id: []const u8, author_id: []const u8, author_name: []const u8, is_dm: bool, prompt: []const u8, replay: bool };
+
+fn askImage(j: *const ImgJob, replay: bool) ImgResult {
+    const body = stringify(ImgReq{ .id = j.id, .channel_id = j.channel_id, .author_id = j.author_id, .author_name = j.author_name, .is_dm = j.is_dm, .prompt = j.prompt, .replay = replay }) catch return .failed;
+    defer A.free(body);
+    const r = brainReq("POST", "/discord/image", body, "application/json", cfg.img_timeout_s) catch |e| {
+        logf("image: brain call failed ({s}); treating as down", .{@errorName(e)});
+        return .down;
+    };
+    if (r.status == 502 or r.status == 503) {
+        A.free(r.body);
+        return .down;
+    }
+    if (r.status == 200 and std.mem.startsWith(u8, r.body, "\x89PNG")) return .{ .png = r.body };
+    defer A.free(r.body);
+    const parsed = json.parseFromSlice(json.Value, A, r.body, .{}) catch return .failed;
+    defer parsed.deinit();
+    if (gbool(parsed.value, "down")) return .down;
+    if (gs(parsed.value, "reply")) |rep| return .{ .text = A.dupe(u8, rep) catch return .failed };
+    return .failed;
+}
+
+fn enqueueImg(j: *ImgJob, a: std.mem.Allocator) void {
+    if (j.itoken.len > 0) {
+        replyImg(j, IMG_QUEUED_TEXT);
+    } else if (j.notice_id.len > 0) {
+        _ = editMsg(j.channel_id, j.notice_id, IMG_QUEUED_TEXT);
+    } else if (postMsg(j.channel_id, j.id, IMG_QUEUED_TEXT)) |nid| {
+        j.notice_id = a.dupe(u8, nid) catch "";
+        A.free(nid);
+    }
+    const s = stringify(j.*) catch return;
+    defer A.free(s);
+    const name = std.fmt.allocPrint(A, "imgqueue/{d}-{s}.json", .{ std.time.milliTimestamp(), j.id }) catch return;
+    defer A.free(name);
+    const p = path2(cfg.dir, name) catch return;
+    defer A.free(p);
+    std.fs.cwd().writeFile(.{ .sub_path = p, .data = s, .flags = .{ .mode = 0o600 } }) catch |e| {
+        logf("image: cannot persist queued job: {s}", .{@errorName(e)});
+        return;
+    };
+    logf("image: queued {s} (brain/imagegen down)", .{j.id});
+}
+
+/// Returns false only when a replayed job is still undeliverable (keep it queued).
+fn finishImage(j: *ImgJob, a: std.mem.Allocator, res: ImgResult, replay: bool) bool {
+    switch (res) {
+        .png => |png| {
+            defer A.free(png);
+            const ok = deliverPng(j, png);
+            if (!ok) replyImg(j, "The image was made but uploading it to Discord failed. Try again.");
+            const ms = std.time.milliTimestamp() - j.t;
+            logf("image {s} delivered={} {d} bytes in {d} ms", .{ j.id, ok, png.len, ms });
+            const rep = std.fmt.allocPrint(A, "[image {d} bytes]", .{png.len}) catch "";
+            defer if (rep.len > 0) A.free(rep);
+            convLog(.{ .t = std.time.milliTimestamp(), .id = j.id, .channel_id = j.channel_id, .author_id = j.author_id, .author = j.author_name, .dm = j.is_dm, .content = j.prompt, .reply = rep, .mode = "image", .ms = ms });
+        },
+        .text => |t| {
+            defer A.free(t);
+            replyImg(j, t);
+        },
+        .down => {
+            if (replay) return false;
+            enqueueImg(j, a);
+        },
+        .failed => replyImg(j, IMG_FAIL_TEXT),
+    }
+    return true;
+}
+
+fn typingLoop(ch: []const u8, done: *std.atomic.Value(bool)) void {
+    var n: u32 = 0;
+    while (!done.load(.acquire)) : (n += 1) {
+        if (n > 0 and n % 32 == 0) typing(ch); // every ~8 s
+        sleepMs(250);
+    }
+}
+
+fn imgWorker(o: *OwnedJob) void {
+    const j = &o.job;
+    const a = o.arena.allocator();
+    defer {
+        img_mu.lock();
+        _ = img_users.remove(j.author_id);
+        img_mu.unlock();
+        _ = img_inflight.fetchSub(1, .monotonic);
+        freeJob(o);
+    }
+    if (j.itoken.len == 0) {
+        typing(j.channel_id);
+        if (postMsg(j.channel_id, j.id, IMG_GEN_TEXT)) |nid| {
+            j.notice_id = a.dupe(u8, nid) catch "";
+            A.free(nid);
+        }
+    }
+    var done = std.atomic.Value(bool).init(false);
+    const tt: ?std.Thread = if (j.itoken.len == 0) (std.Thread.spawn(.{}, typingLoop, .{ j.channel_id, &done }) catch null) else null;
+    const res = askImage(j, false);
+    done.store(true, .release);
+    if (tt) |t| t.join();
+    _ = finishImage(j, a, res, false);
+}
+
+/// Validate, enforce 1-per-user and the in-flight cap, then render on its own thread (chat stays responsive).
+fn startImage(j: ImgJob) void {
+    const refusal: ?[]const u8 = if (j.prompt.len == 0) IMG_USAGE else if (j.prompt.len > cfg.img_max_prompt) "Prompt too long (max 400 chars)." else imgFilter(j.prompt);
+    if (refusal) |r| {
+        logf("image: refused {s} locally", .{j.id});
+        return replyImg(&j, r);
+    }
+    img_mu.lock();
+    if (img_users.contains(j.author_id)) {
+        img_mu.unlock();
+        return replyImg(&j, "Still rendering your last image. One at a time.");
+    }
+    if (img_inflight.load(.monotonic) >= cfg.img_max_inflight) {
+        img_mu.unlock();
+        return replyImg(&j, "The image generator is busy. Try again in a few minutes.");
+    }
+    const o = cloneJob(j) catch {
+        img_mu.unlock();
+        return;
+    };
+    img_users.put(A, o.job.author_id, {}) catch {};
+    _ = img_inflight.fetchAdd(1, .monotonic);
+    img_mu.unlock();
+    logf("image: job {s} from {s} ({d} chars)", .{ o.job.id, o.job.author_id, o.job.prompt.len });
+    if (std.Thread.spawn(.{}, imgWorker, .{o})) |t| t.detach() else |_| imgWorker(o);
+}
+
+fn interactionThread(o: *OwnedJob) void {
+    defer freeJob(o);
+    const p = std.fmt.allocPrint(A, "/interactions/{s}/{s}/callback", .{ o.job.id, o.job.itoken }) catch return;
+    defer A.free(p);
+    const st = restCT(.POST, p, "{\"type\":5}", "application/json", null) catch 0;
+    if (st >= 300 or st == 0) logf("image: interaction ack failed ({d})", .{st});
+    startImage(o.job);
+}
+
+/// INTERACTION_CREATE: /imagine prompt:<text>. Ack (deferred) at once, then render.
+fn onInteraction(d: json.Value) void {
+    if ((gnum(d, "type") orelse 0) != 2) return;
+    const data = gobj(d, "data") orelse return;
+    const name = gs(data, "name") orelse return;
+    if (!std.mem.eql(u8, name, "imagine")) return;
+    const iid = gs(d, "id") orelse return;
+    const tok = gs(d, "token") orelse return;
+    const ch = gs(d, "channel_id") orelse (if (gobj(d, "channel")) |c| gs(c, "id") else null) orelse return;
+    const user = (if (gobj(d, "member")) |m| gobj(m, "user") else null) orelse gobj(d, "user") orelse return;
+    const uid = gs(user, "id") orelse return;
+    var prompt: []const u8 = "";
+    if (gobj(data, "options")) |opts| if (opts == .array) for (opts.array.items) |op| {
+        if (gs(op, "name")) |n| if (std.mem.eql(u8, n, "prompt")) {
+            prompt = gs(op, "value") orelse "";
+        };
+    };
+    const o = cloneJob(.{ .id = iid, .channel_id = ch, .author_id = uid, .author_name = gs(user, "username") orelse "", .is_dm = gobj(d, "guild_id") == null, .prompt = std.mem.trim(u8, prompt, " \t\r\n"), .itoken = tok, .app_id = gs(d, "application_id") orelse bot_id, .t = std.time.milliTimestamp() }) catch return;
+    if (std.Thread.spawn(.{}, interactionThread, .{o})) |t| t.detach() else |_| interactionThread(o);
+}
+
+/// Replays queued image requests (oldest first) once the brain + imagegen answer again.
+fn imgQueueLoop() void {
+    const qd = path2(cfg.dir, "imgqueue") catch return;
+    while (true) {
+        sleepMs(15_000);
+        imgq_mu.lock();
+        defer imgq_mu.unlock();
+        var dir = std.fs.cwd().openDir(qd, .{ .iterate = true }) catch continue;
+        defer dir.close();
+        var names = std.ArrayList([]u8).init(A);
+        defer {
+            for (names.items) |n| A.free(n);
+            names.deinit();
+        }
+        var it = dir.iterate();
+        while (it.next() catch null) |e| {
+            if (e.kind == .file and std.mem.endsWith(u8, e.name, ".json")) names.append(A.dupe(u8, e.name) catch continue) catch {};
+        }
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, x: []u8, y: []u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        for (names.items) |n| {
+            const raw = dir.readFileAlloc(A, n, 1 << 16) catch continue;
+            defer A.free(raw);
+            const parsed = json.parseFromSlice(ImgJob, A, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+                dir.deleteFile(n) catch {};
+                continue;
+            };
+            defer parsed.deinit();
+            const o = cloneJob(parsed.value) catch continue;
+            defer freeJob(o);
+            const j = &o.job;
+            if (std.time.milliTimestamp() - j.t > 24 * 3600 * 1000) {
+                replyImg(j, "Sorry, that queued image request expired. Send it again.");
+                dir.deleteFile(n) catch {};
+                continue;
+            }
+            const res = askImage(j, true);
+            if (!finishImage(j, o.arena.allocator(), res, true)) break; // still down: keep the rest
+            dir.deleteFile(n) catch {};
+            logf("image: replayed queued {s}", .{j.id});
+        }
+    }
+}
+
+/// Register /imagine once (POST upserts by name). Remembered in GW_DIR/cmds.ver.
+fn registerCommands() void {
+    if (cmds_started.swap(true, .acq_rel)) return;
+    const vp = path2(cfg.dir, "cmds.ver") catch return;
+    defer A.free(vp);
+    if (std.fs.cwd().readFileAlloc(A, vp, 256)) |v| {
+        defer A.free(v);
+        if (std.mem.eql(u8, std.mem.trim(u8, v, " \n"), CMD_VER)) {
+            logf("slash command /imagine already registered ({s})", .{CMD_VER});
+            return;
+        }
+    } else |_| {}
+    const p = std.fmt.allocPrint(A, "/applications/{s}/commands", .{bot_id}) catch return;
+    defer A.free(p);
+    const st = restCT(.POST, p, CMD_JSON, "application/json", null) catch 0;
+    if (st == 200 or st == 201) {
+        std.fs.cwd().writeFile(.{ .sub_path = vp, .data = CMD_VER ++ "\n" }) catch {};
+        logf("registered slash command /imagine (HTTP {d})", .{st});
+    } else logf("registering /imagine failed (HTTP {d})", .{st});
+}
+
+/// GW_CMD_CHECK=1: read-only report of the application's interaction setup and registered commands, then exit.
+fn cmdCheck() noreturn {
+    var out = std.ArrayList(u8).init(A);
+    defer out.deinit();
+    const st = rest(.GET, "/applications/@me", null, &out) catch std.process.exit(1);
+    const pa = json.parseFromSlice(json.Value, A, out.items, .{}) catch std.process.exit(1);
+    const app_id = gs(pa.value, "id") orelse "?";
+    const iurl = gs(pa.value, "interactions_endpoint_url") orelse "";
+    logf("CMDCHECK /applications/@me -> {d} app={s} interactions_endpoint_url={s}", .{ st, app_id, if (iurl.len > 0) "SET (gateway gets no interactions!)" else "none (interactions arrive on the gateway)" });
+    var out2 = std.ArrayList(u8).init(A);
+    defer out2.deinit();
+    const p = std.fmt.allocPrint(A, "/applications/{s}/commands", .{app_id}) catch std.process.exit(1);
+    const st2 = rest(.GET, p, null, &out2) catch std.process.exit(1);
+    const pc = json.parseFromSlice(json.Value, A, out2.items, .{}) catch std.process.exit(1);
+    if (pc.value == .array) for (pc.value.array.items) |c| {
+        logf("CMDCHECK command /{s} id={s} contexts={s}", .{ gs(c, "name") orelse "?", gs(c, "id") orelse "?", if (gobj(c, "contexts") != null) "set" else "default" });
+    };
+    logf("CMDCHECK commands -> {d} ({d} total)", .{ st2, if (pc.value == .array) pc.value.array.items.len else 0 });
+    std.process.exit(if (st == 200 and st2 == 200) 0 else 1);
 }
 
 // ---------------------------------------------------------------- websocket over TLS
@@ -835,6 +1329,8 @@ fn runSession() !void {
                 const d = gobj(v, "d") orelse continue;
                 if (std.mem.eql(u8, t, "MESSAGE_CREATE")) {
                     onMessage(d);
+                } else if (std.mem.eql(u8, t, "INTERACTION_CREATE")) {
+                    onInteraction(d);
                 } else if (std.mem.eql(u8, t, "READY")) {
                     clearSession();
                     if (gs(d, "session_id")) |sid| session_id = A.dupe(u8, sid) catch null;
@@ -853,6 +1349,9 @@ fn runSession() !void {
                         guilds = g.array.items.len;
                     };
                     ready_ok.store(true, .release);
+                    if (cfg.register_cmds and !cfg.dry and !cmds_started.load(.acquire)) {
+                        if (std.Thread.spawn(.{}, registerCommands, .{})) |th| th.detach() else |_| {}
+                    }
                     logf("gateway READY as {s} id={s} guilds={d} (zig gateway, brain {s}:{d})", .{ name, bot_id, guilds, cfg.brain_host, cfg.brain_port });
                 } else if (std.mem.eql(u8, t, "RESUMED")) {
                     ready_ok.store(true, .release);
@@ -999,7 +1498,9 @@ fn injectLoop() void {
             continue;
         };
         defer p.deinit();
-        onMessage(p.value);
+        if (gs(p.value, "__t")) |tt| {
+            if (std.mem.eql(u8, tt, "INTERACTION_CREATE")) if (gobj(p.value, "d")) |dd| onInteraction(dd);
+        } else onMessage(p.value);
         _ = c.stream.write("ok\n") catch {};
     }
 }
@@ -1030,11 +1531,15 @@ pub fn main() !void {
         logf("another arcis-discord-gw holds {s}; exiting", .{lockp});
         std.process.exit(0);
     };
-    for ([_][]const u8{ "queue", "log" }) |sub| {
+    for ([_][]const u8{ "queue", "log", "imgqueue" }) |sub| {
         const p = try path2(cfg.dir, sub);
         std.fs.cwd().makePath(p) catch {};
     }
 
+    cfg.img_max_inflight = envInt(u32, "GW_IMG_MAX_INFLIGHT", cfg.img_max_inflight);
+    cfg.img_timeout_s = envInt(i64, "GW_IMG_TIMEOUT_S", cfg.img_timeout_s);
+    cfg.register_cmds = !envBool("GW_NO_CMD_REGISTER");
+    cfg.img_allow_nsfw = envBool("GW_IMG_ALLOW_NSFW");
     if (env("GW_KEY_FILE")) |kp| cfg.gw_key = readSecret(kp) catch "";
     if (!cfg.dry) {
         const tp = env("GW_TOKEN_FILE") orelse {
@@ -1065,10 +1570,12 @@ pub fn main() !void {
         logf("SELFTEST REST GET /users/@me -> {d} (bot {s})", .{ st, uname });
         std.process.exit(if (st == 200) 0 else 1);
     }
+    if (envBool("GW_CMD_CHECK")) cmdCheck();
     logf("arcis-discord-gw starting (dir={s} brain={s}:{d} hold={d}ms max_wait={d}s dry={} gateway={})", .{ cfg.dir, cfg.brain_host, cfg.brain_port, cfg.hold_ms, cfg.max_wait_s, cfg.dry, !cfg.no_gateway });
     (try std.Thread.spawn(.{}, healthLoop, .{})).detach();
     (try std.Thread.spawn(.{}, forwardLoop, .{})).detach();
     (try std.Thread.spawn(.{}, syncLoop, .{})).detach();
+    (try std.Thread.spawn(.{}, imgQueueLoop, .{})).detach();
     if (cfg.inject_port != 0) (try std.Thread.spawn(.{}, injectLoop, .{})).detach();
 
     if (cfg.no_gateway) {
