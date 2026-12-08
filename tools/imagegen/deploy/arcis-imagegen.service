@@ -1,0 +1,40 @@
+[Unit]
+Description=Arcis image worker (127.0.0.1:8153; stable-diffusion.cpp sd-cli per job, SD-Turbo; t391u)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=imgkey:/opt/coven/secrets/imagegen/img.key
+Environment=IMG_KEY_FILE=%d/imgkey
+Environment=IMG_PORT=8153
+Environment=IMG_SD_CLI=/opt/llama/sdcpp/bin/sd-cli
+Environment=IMG_MODEL=/opt/llama/models/image/sd_turbo-f16-q8_0.gguf
+Environment=IMG_TAESD=/opt/llama/models/image/taesd/diffusion_pytorch_model.safetensors
+Environment=IMG_THREADS=6
+Environment=IMG_TIMEOUT_S=120
+Environment=IMG_OUT_DIR=/tmp
+ExecStart=/opt/arcis-imagegen/bin/arcis-imagegen
+Restart=on-failure
+RestartSec=5
+# background lane: never core 3 (CPU 3 + its sibling 7 are the chat lane)
+AllowedCPUs=0-2 4-6
+CPUWeight=20
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=3500M
+MemoryMax=4G
+OOMScoreAdjust=600
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/opt/llama/models/image /opt/llama/sdcpp/bin
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
