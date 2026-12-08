@@ -745,9 +745,12 @@ class H(BaseHTTPRequestHandler):
         opts = b.pop("arcis", None) or {}
         model = b.get("model") or "arcis-auto"
         if _MH is not None and _MH.intercept(self, b, msgs, opts, chunk): return None   # /model command answered
-        if _MH is not None and model in AUTO_MODELS:                                     # `/model use <name>` pin
-            _pin = _MH.sticky(opts.get("key"))
+        if _MH is not None and model in AUTO_MODELS:                                     # `/model use <name>` pin (admin sessions only)
+            _pin = _MH.sticky(opts.get("key"), self.headers, opts)
             if _pin and _pin in catalog(): model = _pin
+        if _MH is not None and model not in AUTO_MODELS:                                 # alias (arcis-uncensored) + admin_only models
+            model, _deny = _MH.resolve_model(model, self.headers, opts)
+            if _deny: return self.j(403, {"error": {"message": _deny, "type": "forbidden"}})
         auto = model in AUTO_MODELS
         t0 = now()
         if auto:

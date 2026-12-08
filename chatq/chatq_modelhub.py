@@ -34,9 +34,42 @@ def _save():
     except Exception:
         pass
 
-def sticky(key):
+CATALOG = os.environ.get("CHATQ_CATALOG", "/opt/llama/models/catalog.json")
+_CAT = {"t": 0.0, "restricted": set(), "alias": {}}
+
+def _cat():
+    if time.time() - _CAT["t"] > 20:
+        try:
+            c = json.load(open(CATALOG)); ms = c if isinstance(c, list) else c.get("models", [])
+            _CAT["restricted"] = {m["instance"] for m in ms if m.get("admin_only")}
+            _CAT["alias"] = {m["alias"]: m["instance"] for m in ms if m.get("alias")}
+        except Exception:
+            pass
+        _CAT["t"] = time.time()
+    return _CAT
+
+def is_admin(headers, opts):
+    """Arcis Bot sessions are keyed hearth-a-<user>-<sid> (admin) / hearth-m-... (member) by coven-bot and the Discord
+    brain (admin DM only). A direct local call with no key is the operator unless it says it is a member."""
+    key = str((opts or {}).get("key") or "")
+    if headers.get("X-Coven-Role", "") == "member" or str((opts or {}).get("role") or "") == "member": return False
+    if key.startswith("hearth-a-"): return True
+    if key.startswith("hearth-m-"): return False
+    return not key
+
+def resolve_model(model, headers, opts):
+    """Map an alias (catalog `alias`, e.g. arcis-uncensored) to its instance and refuse admin_only models for members.
+    Returns (model, error_or_None)."""
+    if not ON: return model, None
+    c = _cat(); m = c["alias"].get(model, model)
+    if m in c["restricted"] and not is_admin(headers, opts):
+        return model, f"{model} is admin-only"
+    return m, None
+
+def sticky(key, headers=None, opts=None):
     """Model pinned with `/model use` for this conversation key, if it is still in the catalog."""
     if not ON or not key: return None
+    if headers is not None and not is_admin(headers, opts): return None
     with _LOCK: v = _load().get(str(key)[:128])
     return v.get("model") if isinstance(v, dict) else None
 
@@ -62,8 +95,7 @@ def intercept(handler, b, msgs, opts, chunk):
     if not ON: return False
     text = last_user_text(msgs).strip()
     if not Cmd.is_command(text): return False
-    member = (handler.headers.get("X-Coven-Role", "") == "member") or (str(opts.get("role") or "") == "member")
-    if member:
+    if not is_admin(handler.headers, opts):
         reply = "⚠️ /model commands are admin-only."
     else:
         res = Cmd.handle(text, CLIENT, by="chatq")
