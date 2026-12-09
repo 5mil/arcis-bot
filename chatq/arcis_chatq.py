@@ -341,6 +341,7 @@ def warm_llms():
     out = []
     for inst, m in catalog().items():
         if (m.get("kind") or "llm") != "llm": continue
+        if m.get("hub"): continue      # model-manager models (admin-only / member-open) are never an automatic rescue target
         if inst_running(inst) and not inst_busy(inst):
             out.append((float(m.get("size_gb") or m.get("peak_rss_gb") or 99), inst))
     return [i for _, i in sorted(out)]
@@ -744,18 +745,25 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(msgs, list) or not msgs: return self.j(400, {"error": {"message": "messages required"}})
         opts = b.pop("arcis", None) or {}
         model = b.get("model") or "arcis-auto"
+        if _MH is not None: _MH.parse_ctx(msgs, opts)                                # Discord brain role tag (verified, stripped)
         if _MH is not None and _MH.intercept(self, b, msgs, opts, chunk): return None   # /model command answered
         if _MH is not None and model in AUTO_MODELS:                                     # `/model use <name>` pin (admin sessions only)
-            _pin = _MH.sticky(opts.get("key"), self.headers, opts)
+            _pin = _MH.sticky(_MH.pin_key(opts), self.headers, opts)
             if _pin and _pin in catalog(): model = _pin
         if _MH is not None and model not in AUTO_MODELS:                                 # alias (arcis-uncensored) + admin_only models
             model, _deny = _MH.resolve_model(model, self.headers, opts)
             if _deny: return self.j(403, {"error": {"message": _deny, "type": "forbidden"}})
+            if not _deny:                                                            # member-open models: content filter (members), start on demand, idle touch
+                _rep = _MH.prepare(model, self.headers, opts, msgs)
+                if _rep: return _MH._write(self, b, _rep, chunk)
         auto = model in AUTO_MODELS
         t0 = now()
         if auto:
             route = decide(model, msgs, opts.get("think") or "auto")
             route = rescue_route(route)
+            if _MH is not None and model == "arcis-task":                            # Discord default model (catalog discord_default) with fallback to this route
+                route, _refuse = _MH.discord_route(route, self.headers, opts, msgs)
+                if _refuse: return _MH._write(self, b, _refuse, chunk)
             if opts.get("persona", True) and model != "arcis-task": msgs = with_persona(msgs)
         else:
             route = {"model": model, "tier": "explicit", "think": opts.get("think") or "keep"}

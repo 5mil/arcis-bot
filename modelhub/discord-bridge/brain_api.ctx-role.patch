@@ -1,0 +1,41 @@
+--- brain/brain_api.py.orig	2026-12-08 19:35:45.778898836 -0500
++++ brain/brain_api.py.new	2026-12-08 19:35:45.790899109 -0500
+@@ -60,7 +60,29 @@
+     return Down(str(r.__class__.__name__))
+ 
+ 
++# ---- 2026-12-08 role tag: arcis-botd's /chat does not tell arcis-chatq who is asking, so every Discord message used to look like the
++# operator. We append a signed, invisible tag (role + coven user) to the message; arcis-chatq verifies it with the shared key
++# (systemd credential ctxkey), strips it before any model sees it, and uses it for /model role checks, pins and the Discord default.
++import hashlib, hmac as _hmac
++_CTXKEY = None
++def _ctx_key():
++    global _CTXKEY
++    if _CTXKEY is None:
++        try: _CTXKEY = open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent"), "ctxkey"), "rb").read().strip()
++        except Exception: _CTXKEY = b""
++    return _CTXKEY
++
++def _ctx_tag(session):
++    try:
++        role, rest = session.split("-", 1); user = rest.rsplit("-", 1)[0]
++        if role not in ("a", "m") or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,40}", user) or not _ctx_key(): return ""
++        sig = _hmac.new(_ctx_key(), f"{role}:{user}".encode(), hashlib.sha256).hexdigest()[:16]
++        return f"\u2063\u2063ctx:{role}:{user}:{sig}\u2063\u2063"
++    except Exception:
++        return ""
++
+ def botd_chat(session, message, memory):
++    message = str(message).replace("\u2063", "") + _ctx_tag(session)
+     data = json.dumps({"session": session, "message": message, "memory": memory}).encode()
+     req = urllib.request.Request(B.BOTD + "/chat", data=data, method="POST",
+                                  headers={"Content-Type": "application/json", "User-Agent": "arcis-discord-brain"})
+@@ -112,6 +134,8 @@
+         return f"Message too long (max {B.MAX_MSG} chars)."
+     if B.REFUSE.search(content):
+         return "Not available here. Deploys (Approve & apply) happen in coven → Admin → Improve; wallets, keys, orders, pushes and restarts are never available."
++    if not (admin and is_dm) and re.match(r"(?i)^\s*/models?\b", content) and not re.match(r"(?i)^\s*/models?(\s+(list|ls|installed|use|switch|select|help)\b.*)?\s*$", content):
++        return "That /model command is admin-only here. Members can use `/model list`, `/model use <name>` and `/model use auto`."
+     if not (admin and is_dm) and B.MEMBER_REFUSE.search(content):
+         return "This is chat only here. Admin commands work only in the owner's DM."
+     if not replay:

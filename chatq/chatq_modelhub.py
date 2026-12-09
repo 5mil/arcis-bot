@@ -6,7 +6,7 @@ The last user message starting with `/model` is answered by the local model mana
 owner's Arcis Bot daemon and coven-bot (which refuses `/model` from members before it reaches us); requests marked
 as a member (header X-Coven-Role: member or arcis.role=member) are refused here too. Off with CHATQ_MODELHUB=0.
 """
-import json, os, secrets, sys, threading, time
+import hashlib, hmac, json, os, re, secrets, sys, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for p in (HERE, os.path.join(HERE, "..", "modelhub")):
@@ -35,7 +35,7 @@ def _save():
         pass
 
 CATALOG = os.environ.get("CHATQ_CATALOG", "/opt/llama/models/catalog.json")
-_CAT = {"t": 0.0, "restricted": set(), "alias": {}}
+_CAT = {"t": 0.0, "restricted": set(), "alias": {}, "members": {}, "discord": None}
 
 def _cat():
     if time.time() - _CAT["t"] > 20:
@@ -43,12 +43,52 @@ def _cat():
             c = json.load(open(CATALOG)); ms = c if isinstance(c, list) else c.get("models", [])
             _CAT["restricted"] = {m["instance"] for m in ms if m.get("admin_only")}
             _CAT["alias"] = {m["alias"]: m["instance"] for m in ms if m.get("alias")}
+            # members: hub models an admin opened to members (flag `members`); discord: the one Discord default (`discord_default`)
+            _CAT["members"] = {m["instance"]: m for m in ms if m.get("members") and not m.get("admin_only") and m.get("kind", "llm") == "llm"}
+            d = [m["instance"] for m in ms if m.get("discord_default") and m["instance"] in _CAT["members"]]
+            _CAT["discord"] = d[0] if d else None
         except Exception:
             pass
         _CAT["t"] = time.time()
     return _CAT
 
+# ---- Discord brain role tag (2026-12-08) ----
+# arcis-botd's /chat (what the Discord brain uses) sends chatq no conversation key, so every Discord message looked like the
+# operator. The brain appends a signed invisible tag to the user message (role + coven user, HMAC with the shared systemd
+# credential `ctxkey`). parse_ctx strips every tag from the messages (models never see it) and records the verified identity
+# of the LAST user message in opts["_ctx"]. A tag that fails verification (or cannot be verified) counts as a member.
+CTX_RE = re.compile("\u2063\u2063ctx:([am]):([A-Za-z0-9_.@-]{1,40}):([0-9a-f]{16})\u2063\u2063")
+_CTXKEY = [None]
+def _ctx_key():
+    if _CTXKEY[0] is None:
+        try: _CTXKEY[0] = open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent"), "ctxkey"), "rb").read().strip()
+        except Exception: _CTXKEY[0] = b""
+    return _CTXKEY[0]
+
+def parse_ctx(msgs, opts):
+    if "\u2063" not in json.dumps(msgs, ensure_ascii=False): return None
+    last_user = max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1); ctx = None
+    for i, m in enumerate(msgs):
+        c = m.get("content")
+        if not isinstance(c, str) or "\u2063" not in c: continue
+        tags = CTX_RE.findall(c); m["content"] = c = CTX_RE.sub("", c).replace("\u2063", "")
+        if i == last_user:
+            k = _ctx_key(); role, user, sig = tags[-1] if tags else (None, None, None)
+            if role and k and hmac.compare_digest(sig, hmac.new(k, f"{role}:{user}".encode(), hashlib.sha256).hexdigest()[:16]):
+                ctx = {"role": "admin" if role == "a" else "member", "user": user, "key": f"hearth-{role}-{user}-discord", "discord": True}
+            else:
+                ctx = {"role": "member", "user": None, "key": None, "discord": False, "forged": True}
+    if ctx: opts["_ctx"] = ctx
+    return ctx
+
+def pin_key(opts):
+    """Conversation key for /model pins: the verified Discord identity, else the client's arcis.key."""
+    c = (opts or {}).get("_ctx")
+    return c["key"] if c and c.get("key") else (opts or {}).get("key")
+
 def is_admin(headers, opts):
+    c = (opts or {}).get("_ctx")
+    if c: return c["role"] == "admin"
     """Arcis Bot sessions are keyed hearth-a-<user>-<sid> (admin) / hearth-m-... (member) by coven-bot and the Discord
     brain (admin DM only). A direct local call with no key is the operator unless it says it is a member."""
     key = str((opts or {}).get("key") or "")
@@ -67,11 +107,87 @@ def resolve_model(model, headers, opts):
     return m, None
 
 def sticky(key, headers=None, opts=None):
-    """Model pinned with `/model use` for this conversation key, if it is still in the catalog."""
+    """Model pinned with `/model use` for this conversation key, if it is still in the catalog. Members keep a pin only
+    while the model is still open to members."""
     if not ON or not key: return None
-    if headers is not None and not is_admin(headers, opts): return None
     with _LOCK: v = _load().get(str(key)[:128])
-    return v.get("model") if isinstance(v, dict) else None
+    pin = v.get("model") if isinstance(v, dict) else None
+    if pin and headers is not None and not is_admin(headers, opts) and pin not in _cat()["members"]: return None
+    return pin
+
+# ---- members-flagged models: content filter, start on demand, idle touch (2026-12-08) ----
+unsafe = Cmd.unsafe; REFUSAL = Cmd.REFUSAL   # filter lives in modelhub_cmd (shared with coven-bot)
+
+def member_models(): return _cat()["members"]
+
+def _health(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r: return r.status == 200
+    except Exception: return False
+
+def _busy(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/slots", timeout=2) as r: return any(x.get("is_processing") for x in json.loads(r.read()))
+    except Exception: return False
+
+def touch(model):
+    """Tell the model manager the model was just used (idle auto-stop clock). Fire and forget."""
+    threading.Thread(target=lambda: CLIENT.call("POST", "/touch", {"name": model}, by="chatq", timeout=5), daemon=True).start()
+
+def ensure_up(model):
+    """Start a members-flagged model on demand (modelhub refuses when it does not fit; nothing else is stopped).
+    Returns (ok, message)."""
+    m = _cat()["members"].get(model)
+    if not m: return False, f"{model} is not available"
+    port = m.get("port")
+    if port and _health(port): return True, ""
+    code, j = CLIENT.call("POST", "/ondemand", {"name": model, "wait": 50}, by="chatq", timeout=70)
+    if code == 200 and j.get("status") != "refused" and (j.get("healthy") or (port and _health(port))): return True, ""
+    if code == 200 and j.get("status") == "refused":
+        return False, f"{model} is offline right now and there isn't enough free memory to start it. Try again in a few minutes, or `/model use auto`."
+    if code == 200: return False, f"{model} is still loading. Try again in about a minute."
+    return False, f"{model} is offline right now ({str((j or {}).get('error') or code)[:120]}). Try again later, or `/model use auto`."
+
+def prepare(model, headers, opts, msgs):
+    """For an explicit member-open model: content filter for member traffic, start on demand, idle touch.
+    Returns None to continue, or a reply text to send instead of calling the model."""
+    if not ON or model not in _cat()["members"]: return None
+    if not is_admin(headers, opts) and unsafe(last_user_text(msgs)): return REFUSAL
+    ok, msg = ensure_up(model)
+    if not ok: return "⚠️ " + msg
+    touch(model); return None
+
+DISCORD_KEY = re.compile(r"^hearth-[am]-.+-discord$")
+DISCORD_SKIP_TASKS = ("vision", "voice", "image", "long", "plan")   # capability-bound routes keep their specialist
+def _est_tok(msgs):
+    n = 0
+    for m in msgs or []:
+        c = m.get("content")
+        if isinstance(c, list): c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+        n += len(str(c or "")) + 16
+    return int(n / 3.6)
+
+def discord_route(route, headers, opts, msgs):
+    """Discord default model. For Discord sessions (arcis.key hearth-<a|m>-<user>-discord) on the task router, route to the
+    catalog's `discord_default` model when it is warm and idle; otherwise (down, busy, unfit task) keep the current route.
+    The old model + its fallbacks stay in route['fallbacks'], so an error before the first byte falls back too.
+    Returns (route, refusal_text_or_None)."""
+    if not ON or os.environ.get("CHATQ_DISCORD_DEFAULT", "1") == "0": return route, None
+    d = _cat()["discord"]; key = str(pin_key(opts) or "")
+    if not d or not DISCORD_KEY.match(key) or route.get("task") in DISCORD_SKIP_TASKS or route.get("model") == d: return route, None
+    m = _cat()["members"].get(d); port = m.get("port") if m else None
+    if not port: return route, None
+    if not _health(port):
+        threading.Thread(target=lambda: CLIENT.call("POST", "/ondemand", {"name": d, "wait": 5}, by="chatq-discord", timeout=20), daemon=True).start()
+        return dict(route, note=(route.get("note") or "") + f" [{d} is down; default route used]"), None
+    if _busy(port): return dict(route, note=(route.get("note") or "") + f" [{d} busy; default route used]"), None
+    if not is_admin(headers, opts) and unsafe(last_user_text(msgs)): return route, REFUSAL
+    # latency guard: Dolphin 8B prefills ~24 tok/s on this CPU, so long prompts (memory facts, history) stay on the default route
+    cap = int(os.environ.get("CHATQ_DISCORD_MAX_PROMPT_TOK", "700") or 0)
+    if cap and _est_tok(msgs) > cap: return dict(route, note=(route.get("note") or "") + f" [prompt > {cap} tok; default route kept for speed]"), None
+    old = route.get("model"); fb = [old] + [x for x in (route.get("fallbacks") or []) if x not in (old, d)]
+    touch(d)
+    return dict(route, model=d, think="off", tier="discord-dolphin", fallbacks=fb, note=f"discord default {d}; fallback {old}"), None
 
 def _set(key, model):
     with _LOCK:
@@ -95,17 +211,15 @@ def intercept(handler, b, msgs, opts, chunk):
     if not ON: return False
     text = last_user_text(msgs).strip()
     if not Cmd.is_command(text): return False
-    if not is_admin(handler.headers, opts):
-        reply = "⚠️ /model commands are admin-only."
-    else:
-        res = Cmd.handle(text, CLIENT, by="chatq")
-        reply = res["text"]
-        if res.get("use"):
-            key = opts.get("key")
-            if not key:
-                reply += "\n\n(This client sent no conversation key, so the choice cannot stick here; pick the model directly instead.)"
-            else:
-                _set(key, None if res["use"] == "auto" else res["use"])
+    admin = is_admin(handler.headers, opts)
+    res = Cmd.handle(text, CLIENT, by="chatq" if admin else "chatq-member", role="admin" if admin else "member")
+    reply = res["text"]
+    if res.get("use"):
+        key = pin_key(opts)
+        if not key:
+            reply += "\n\n(This client sent no conversation key, so the choice cannot stick here; pick the model directly instead.)"
+        else:
+            _set(key, None if res["use"] == "auto" else res["use"])
     _write(handler, b, reply, chunk)
     return True
 
