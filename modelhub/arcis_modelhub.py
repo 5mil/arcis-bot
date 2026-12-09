@@ -40,6 +40,8 @@ DEFAULT_CTX = int(E("MODELHUB_DEFAULT_CTX", "8192"))
 THREADS = int(E("MODELHUB_THREADS", "4"))
 PINNED = tuple(E("MODELHUB_PINNED", "gpt-oss-20b,qwen3-4b-instruct,qwen3-embedding-0.6b,qwen3-reranker-0.6b,bge-m3,bge-reranker-v2-m3").split(","))
 BG_CPUS = E("MODELHUB_BG_CPUS", "4 5 6 7")   # background CPU lane (HT siblings; CPU 3 stays with chat). Same lane as gpt-oss-20b
+IDLE_DEFAULT_MIN = float(E("MODELHUB_IDLE_MIN", "15"))   # members-flagged models stop after this many idle minutes (keep_warm models never do)
+CHAT_CPUS = E("MODELHUB_CHAT_CPUS", "0 1 2 3")   # interactive lane (same as qwen3-4b-instruct, incl. reserved core 3), for lane=chat models
 WAKE_BACKEND = {"gpt-oss-20b": 8181}      # wake-proxied: catalog port is the proxy, the unit listens here
 SYSTEMCTL = "/usr/bin/systemctl"
 VISUDO = "/usr/sbin/visudo"
@@ -649,7 +651,9 @@ def fetch_main():
 
 # ------------------------------------------------------------------ actions
 _START_LOCK = threading.Lock()
-def models_view():
+LAST_USE = {}        # instance -> last use (chatq/coven-bot touch it; also refreshed while a slot is processing)
+HELD = set()         # keep_warm models an admin stopped on purpose (the keep-warm watchdog leaves them alone)
+def models_view(members_only=False):
     cat = catalog_models(); st = unit_states([m["instance"] for m in cat]); avail = mem_available_gb()
     out = []
     for m in cat:
@@ -659,7 +663,14 @@ def models_view():
                     "running": s in ("active", "activating"), "healthy": healthy(real_port(m)) if s == "active" else False,
                     "pinned": i in PINNED, "hub": bool(m.get("hub")), "source": m.get("source"), "license": m.get("license"),
                     "fits_now": s in ("active", "activating") or (avail - peak >= HEADROOM_GB), "role": m.get("role"),
-                    "admin_only": bool(m.get("admin_only")), "alias": m.get("alias"), "gen_tps": m.get("chat_gen_tps"), "load_s": m.get("load_s")})
+                    "admin_only": bool(m.get("admin_only")), "alias": m.get("alias"), "gen_tps": m.get("chat_gen_tps"), "load_s": m.get("load_s"),
+                    "members": bool(m.get("members")), "keep_warm": bool(m.get("keep_warm")), "discord_default": bool(m.get("discord_default")),
+                    "idle_stop_min": (m.get("idle_stop_min") or IDLE_DEFAULT_MIN) if (m.get("members") and not m.get("keep_warm")) else None,
+                    "lane": m.get("lane") or "bg", "train_ctx": m.get("train_ctx")})
+    if members_only:
+        keep = ("instance", "kind", "state", "running", "healthy", "size_gb", "quant", "ctx", "gen_tps", "load_s", "license", "alias", "fits_now",
+                "keep_warm", "discord_default", "idle_stop_min", "peak_rss_gb")
+        out = [{k: m[k] for k in keep} for m in out if m["members"] and m["kind"] == "llm"]
     return {"models": out, "mem_available_gb": round(avail, 1), "headroom_gb": HEADROOM_GB, "disk_free_gb": round(disk_free_gb(), 1),
             "hf_token": bool(hf_token()), "hf_token_path": HF_TOKEN_FILES[0], "pinned": list(PINNED)}
 
@@ -686,7 +697,7 @@ def do_start(b, by):
             if not fit["fits"]:
                 return {"status": "refused", "name": name, "fit": fit, "stopped": stopped,
                         "error": f"{name} needs ~{peak} GB but only {fit['mem_available_gb']} GB is available (keeping {HEADROOM_GB} GB free). " + fit.get("advice", "")}
-            sysctl("start", name); log("started", name, "by", by)
+            sysctl("start", name); log("started", name, "by", by); HELD.discard(name); LAST_USE[name] = now()
     finally:
         _START_LOCK.release()
     wait = max(0, min(int(b.get("wait") or 0), 50)); t0 = now(); ok = False
@@ -701,6 +712,7 @@ def do_stop(b, by):
     if not m: raise ValueError(f"not in the catalog: {name}")
     if name in PINNED and not b.get("force"): raise ValueError(f"{name} is pinned (other services depend on it); pass force=true to stop it anyway")
     sysctl("stop", name); log("stopped", name, "by", by)
+    if m.get("keep_warm"): HELD.add(name)      # an explicit stop of a keep-warm model is respected until it is started again
     return {"status": "stopped", "name": name}
 
 def do_delete(b, by):
@@ -724,7 +736,7 @@ def do_delete(b, by):
     return {"status": "deleted", "name": name, "files": files}
 
 EDIT_FIELDS = {"peak_rss_gb": float, "memory_max_gb": int, "ctx": int, "verified": bool, "note": str, "role": str, "admin_only": bool,
-               "alias": str, "load_s": float, "chat_gen_tps": float, "chat_prompt_tps": float, "pp512_tps": float, "tg128_tps": float, "license": str}
+               "alias": str, "members": bool, "keep_warm": bool, "discord_default": bool, "idle_stop_min": float, "lane": str, "load_s": float, "chat_gen_tps": float, "chat_prompt_tps": float, "pp512_tps": float, "tg128_tps": float, "license": str}
 def do_edit(b, by):
     """Change catalog metadata of a hub-pulled model (and keep env CTX / memory drop-in in step). Stopped models only for ctx/memory."""
     name = str(b.get("name") or ""); m = cat_map().get(name)
@@ -738,6 +750,15 @@ def do_edit(b, by):
             elif t is str: v = str(v)[:300]
             else: v = t(v)
             upd[k] = v
+    if "lane" in upd and upd["lane"] not in ("bg", "chat"): raise ValueError("lane must be bg or chat")
+    if "idle_stop_min" in upd and not (1 <= upd["idle_stop_min"] <= 1440): raise ValueError("idle_stop_min must be 1-1440")
+    if upd.get("members") and m.get("kind") != "llm": raise ValueError("only chat (llm) models can be opened to members")
+    if upd.get("discord_default"):
+        if m.get("kind") != "llm": raise ValueError("only a chat (llm) model can be the Discord default")
+        upd["members"] = True; upd["keep_warm"] = True     # the Discord default is member-visible and never idle-stopped
+    if upd.get("members") and "admin_only" not in upd: upd["admin_only"] = False
+    if upd.get("admin_only"): upd["members"] = False; upd["discord_default"] = False
+    if upd.get("members") is False: upd["discord_default"] = False
     if "alias" in upd and upd["alias"] and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,39}", upd["alias"]): raise ValueError("bad alias")
     if ("ctx" in upd or "memory_max_gb" in upd) and unit_states([name])[name] in ("active", "activating"): raise ValueError(f"stop {name} before changing ctx/memory")
     if "ctx" in upd and not (512 <= upd["ctx"] <= 131072): raise ValueError("ctx must be 512-131072")
@@ -746,11 +767,17 @@ def do_edit(b, by):
         txt = re.sub(r"(?m)^CTX=.*$", f"CTX={upd['ctx']}", txt); open(p, "w").write(txt)
     if "memory_max_gb" in upd:
         with open(os.path.join(UNITDIR, f"llama@{name}.service.d", "memory.conf"), "w") as f: f.write(f"[Service]\nMemoryMax={upd['memory_max_gb']}G\n")
+    if "lane" in upd:
+        cpus, nice, w = (CHAT_CPUS, 0, 400) if upd["lane"] == "chat" else (BG_CPUS, 5, 100)
+        extra = "AllowedCPUs=0-7\nOOMScoreAdjust=-300\nMemoryLow=3G\n" if upd["lane"] == "chat" else ""   # chat lane may use the reserved core 3 (the system slice excludes it), like qwen3-4b-instruct
+        with open(os.path.join(UNITDIR, f"llama@{name}.service.d", "cpu.conf"), "w") as f:
+            f.write(f"[Service]\n# arcis-modelhub lane={upd['lane']}\nNice={nice}\nCPUWeight={w}\nCPUAffinity={cpus}\n{extra}")
     def mut(models):
         for x in models:
             if x.get("instance") == name: x.update(upd)
+            elif upd.get("discord_default") and x.get("discord_default"): x["discord_default"] = False   # only one Discord default
     catalog_write(mut)
-    if "ctx" in upd or "memory_max_gb" in upd: subprocess.run([SYSTEMCTL, "daemon-reload"], timeout=60)
+    if "ctx" in upd or "memory_max_gb" in upd or "lane" in upd: subprocess.run([SYSTEMCTL, "daemon-reload"], timeout=60)
     log("edited", name, sorted(upd), "by", by)
     return {"status": "edited", "name": name, "changed": sorted(upd)}
 
@@ -785,6 +812,56 @@ def do_chat(b):
     tm = d.get("timings") or {}
     return {"name": name, "content": msg.get("content"), "reasoning": msg.get("reasoning_content"), "ms": int((now() - t0) * 1000),
             "gen_tps": round(tm.get("predicted_per_second") or 0, 2), "prompt_tps": round(tm.get("prompt_per_second") or 0, 2)}
+
+def do_touch(b):
+    name = str(b.get("name") or "")
+    if name in cat_map(): LAST_USE[name] = now()
+    return {"status": "ok"}
+
+def do_ondemand(b, by):
+    """Start a members-flagged model on demand: only models with members/discord_default; never stops anything else
+    (do_start refuses when it does not fit with HEADROOM_GB spare). Waits up to 50 s for it to answer."""
+    name = str(b.get("name") or ""); m = cat_map().get(name)
+    if not m or not (m.get("members") or m.get("discord_default")): raise ValueError(f"{name} is not open for on-demand use")
+    r = do_start({"name": name, "wait": min(int(b.get("wait") or 45), 50)}, by)
+    LAST_USE[name] = now()
+    return r
+
+def slots_busy(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/slots", timeout=2) as r:
+            return any(s.get("is_processing") for s in json.loads(r.read()))
+    except Exception:
+        return False
+
+def idle_tick(seen):
+    """One pass of the idle auto-stop (members models) and the keep-warm watchdog (keep_warm models)."""
+    cat = [m for m in catalog_models() if m.get("hub") and m.get("kind") == "llm" and (m.get("members") or m.get("keep_warm"))]
+    if not cat: return
+    st = unit_states([m["instance"] for m in cat]); t = now()
+    for m in cat:
+        i = m["instance"]; s = st.get(i)
+        if s in ("active", "activating"):
+            seen.setdefault(i, t)
+            if slots_busy(real_port(m)): LAST_USE[i] = t
+            if m.get("keep_warm") or not m.get("members"): continue
+            last = max(LAST_USE.get(i, 0), seen[i]); lim = 60 * float(m.get("idle_stop_min") or IDLE_DEFAULT_MIN)
+            if t - last >= lim and not slots_busy(real_port(m)):
+                sysctl("stop", i); seen.pop(i, None); log("idle-stop", i, f"idle {int((t - last) // 60)} min")
+        else:
+            seen.pop(i, None)
+            if m.get("keep_warm") and i not in HELD and s in ("inactive", "failed") and not os.path.exists(os.path.join(STATE, "no-keepwarm")):
+                fit = fit_report(m.get("size_gb") or 0, float(m.get("peak_rss_gb") or m.get("size_gb") or 0))
+                if fit["fits"]:
+                    try: sysctl("start", i); log("keep-warm start", i)
+                    except Exception as e: log("keep-warm start failed", i, e)
+
+def idle_loop():
+    seen = {}
+    while True:
+        time.sleep(30)
+        try: idle_tick(seen)
+        except Exception as e: log("idle loop", e.__class__.__name__, str(e)[:200])
 
 def do_cancel(b):
     jid = str(b.get("id") or ""); j = JOBS.get(jid)
@@ -842,7 +919,7 @@ class H(BaseHTTPRequestHandler):
         by = re.sub(r"[^A-Za-z0-9_.@-]", "", self.headers.get("X-Modelhub-By", "") or "")[:40] or "api"
         try:
             if method == "GET":
-                if p == "/models": return self.j(200, models_view())
+                if p == "/models": return self.j(200, models_view(q.get("members") == "1"))
                 if p == "/jobs":
                     with JLOCK: js = sorted(JOBS.values(), key=lambda x: -x["created"])[:30]
                     return self.j(200, {"jobs": [job_public(x) for x in js]})
@@ -873,6 +950,8 @@ class H(BaseHTTPRequestHandler):
                 if p == "/rename": return self.j(200, do_rename(b, by))
                 if p == "/edit": return self.j(200, do_edit(b, by))
                 if p == "/chat": return self.j(200, do_chat(b))
+                if p == "/touch": return self.j(200, do_touch(b))
+                if p == "/ondemand": return self.j(200, do_ondemand(b, by))
             return self.j(404, {"error": "unknown route"})
         except ValueError as e: return self.j(400, {"error": str(e)})
         except urllib.error.HTTPError as e: return self.j(502, {"error": f"upstream HTTP {e.code}"})
@@ -887,6 +966,7 @@ def main():
     os.makedirs(DL_ROOT, exist_ok=True); os.chmod(STATE, 0o755); os.chmod(DL_ROOT, 0o755)
     jobs_load()
     threading.Thread(target=worker_loop, daemon=True, name="worker").start()
+    threading.Thread(target=idle_loop, daemon=True, name="idle").start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H); srv.daemon_threads = True
     log(f"listening 127.0.0.1:{PORT}")
     srv.serve_forever()

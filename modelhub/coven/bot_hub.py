@@ -2,9 +2,12 @@
 
 * admin routes bot/admin/hub/* for the console Engine tab (coven checks session + TOTP, Origin + CSRF for POST and
   never lets members reach bot/admin*; we re-check h.role here);
-* `/model ...` chat commands in the console Arcis Bot chat (bot/send): admin only, answered inline (no model call);
-  `/model use <name>` switches the conversation's model;
-* members cannot send `/model ...` into hearth (Arcis Bot daemon) chat either (chatq would act on it).
+* `/model ...` chat commands in the console Arcis Bot chat (bot/send), answered inline (no model call): admins get all of
+  them; members get only `/model list`, `/model use <member-open model>` and `/model use auto` (catalog flag `members`);
+* members-open models (2026-12-08): content filter for member messages, start on demand through arcis-modelhub (never
+  swapping anything out), no coven-bot idle reaper (arcis-modelhub idles them out; keep_warm models never), usage touches
+  for the idle clock;
+* members cannot send other `/model ...` commands into hearth (Arcis Bot daemon) chat either (chatq would act on it).
 Additive: wraps the existing send/hearth routes by name; everything else is untouched. Disable with
 COVEN_BOT_MODELHUB=0.
 """
@@ -65,13 +68,30 @@ class _Cached:
     def __getattr__(self, k): return getattr(self._h, k)
     def body(self): return self._b
 
+def _members_set():
+    try: return {m["instance"] for m in G["catalog"]() if m.get("members") and not m.get("admin_only")}
+    except Exception: return set()
+
+def _keep_warm_set():
+    try: return {m["instance"] for m in G["catalog"]() if m.get("keep_warm")}
+    except Exception: return set()
+
+def _store_reply(user, cid, cv, text, reply, model):
+    g = G; t = g["now"](); um, am = g["new_id"](), g["new_id"]()
+    with g["_db_lock"], g["db"]() as c:
+        c.execute("INSERT INTO msgs(id,conv,role,content,status,created,meta) VALUES(?,?,?,?,?,?,?)", (um, cid, "user", text, "done", t, json.dumps({"mode": "chat"})))
+        c.execute("INSERT INTO msgs(id,conv,role,content,model,status,created,meta) VALUES(?,?,?,?,?,?,?,?)",
+                  (am, cid, "assistant", reply, model, "done", t + 0.001, json.dumps({"mode": "chat", "filtered": True})))
+    g["touch_conv"](cid)
+    return 200, {"user_msg": um, "msg": am, "mode": "chat", "model": model, "filtered": True}
+
 def _send_cmd(h, user, b, orig):
     g = G; text = str(b.get("text") or "").strip(); cid = b.get("conv", "")
-    if getattr(h, "role", "member") != "admin": return 403, {"error": "/model commands are admin-only"}
+    role = "admin" if getattr(h, "role", "member") == "admin" else "member"
     with g["db"]() as c:
         cv = g["conv_owned"](c, cid, user)
         if not cv: return 404, {"error": "no such conversation"}
-    res = Cmd.handle(text, CLIENT, by=_by(user))
+    res = Cmd.handle(text, CLIENT, by=_by(user), role=role)
     model = cv.get("model") or g["DEFAULT_MODEL"]
     use = res.get("use")
     if use:
@@ -105,6 +125,15 @@ def install(g):
             b = h.body()
             if Cmd.is_command(str(b.get("text") or "")) and b.get("mode", "chat") != "med":
                 return _send_cmd(h, user, b, o_send)
+            if getattr(h, "role", "member") != "admin" and b.get("mode", "chat") != "med":   # content filter for member traffic to member-open models
+                try:
+                    mm = _members_set()
+                    if mm and Cmd.unsafe(str(b.get("text") or "")):
+                        cid = b.get("conv", "")
+                        with G["db"]() as c: cv = G["conv_owned"](c, cid, user)
+                        model = b.get("model") or (cv or {}).get("model")
+                        if cv and model in mm: return _store_reply(user, cid, cv, str(b.get("text") or "").strip(), Cmd.REFUSAL, model)
+                except Exception as e: print("bot_hub: filter check failed:", e.__class__.__name__, flush=True)
             return o_send(_Cached(h, b), user, q)
         R[("POST", "send")] = r_send
     for key in [k for k in R if k[0] == "POST" and k[1].startswith("hearth/") and ("chat" in k[1])]:
@@ -112,8 +141,8 @@ def install(g):
         def wrap(o=o):
             def fn(h, user, q):
                 b = h.body()
-                if Cmd.is_command(str(b.get("message") or "")) and getattr(h, "role", "member") != "admin":
-                    return 403, {"error": "/model commands are admin-only"}
+                if Cmd.is_command(str(b.get("message") or "")) and getattr(h, "role", "member") != "admin" and not Cmd.member_ok(str(b.get("message") or "")):
+                    return 403, {"error": "/model commands are admin-only (members: /model list, /model use <name>, /model use auto)"}
                 return o(_Cached(h, b), user, q)
             return fn
         R[key] = wrap()
@@ -139,6 +168,40 @@ def install(g):
             try: return fn(h, user, q)
             finally: _TL.role = None
         return w
+    # ---- members-open models: on-demand start (no swap), no coven-bot reaper, touch for the idle clock, auto-confirm start ----
+    ModelUnavailable = g.get("ModelUnavailable", RuntimeError)
+    o_gen = g.get("gen_chat")
+    if o_gen:
+        def gen_chat(mid, cid, user, model, allow_start, use_tools):
+            if model in _members_set():
+                allow_start = True        # member-open models start by themselves when memory allows
+                use_tools = False         # plain chat: the tool schemas alone are ~1.5k prompt tokens (~60 s of prefill at ~25 tok/s on this CPU)
+            return o_gen(mid, cid, user, model, allow_start, use_tools)
+        g["gen_chat"] = gen_chat
+    o_start = g.get("start_model")
+    if o_start:
+        def start_model(inst, by, why, swap=True, wait=True, **kw):
+            if inst in _members_set():
+                code, j = CLIENT.call("POST", "/ondemand", {"name": inst, "wait": 50}, by=_by(by), timeout=70)
+                if code != 200 or j.get("status") == "refused":
+                    raise ModelUnavailable(f"{inst} cannot start right now: {(j or {}).get('error') or 'HTTP %s' % code}")
+                return {"status": j.get("status"), "instance": inst, "port": j.get("port"), "stopped": []}
+            return o_start(inst, by, why, swap=swap, wait=wait, **kw)
+        g["start_model"] = start_model
+    o_stop = g.get("stop_model")
+    if o_stop:
+        def stop_model(inst, by, why, force=False):
+            if by == "reaper" and (inst in _members_set() or inst in _keep_warm_set()):
+                raise ModelUnavailable(f"{inst} idle/keep-warm is managed by arcis-modelhub")
+            return o_stop(inst, by, why, force=force)
+        g["stop_model"] = stop_model
+    o_mark = g.get("mark_used")
+    if o_mark:
+        def mark_used(inst):
+            o_mark(inst)
+            if inst in _members_set():
+                threading.Thread(target=lambda: CLIENT.call("POST", "/touch", {"name": inst}, by="coven-bot", timeout=5), daemon=True).start()
+        g["mark_used"] = mark_used
     for k in list(R): R[k] = with_role(R[k])
     print("bot_hub: installed (/model chat commands + bot/admin/hub/*)", flush=True)
     return True
