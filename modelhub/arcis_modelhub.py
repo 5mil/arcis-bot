@@ -664,12 +664,12 @@ def models_view(members_only=False):
                     "pinned": i in PINNED, "hub": bool(m.get("hub")), "source": m.get("source"), "license": m.get("license"),
                     "fits_now": s in ("active", "activating") or (avail - peak >= HEADROOM_GB), "role": m.get("role"),
                     "admin_only": bool(m.get("admin_only")), "alias": m.get("alias"), "gen_tps": m.get("chat_gen_tps"), "load_s": m.get("load_s"),
-                    "members": bool(m.get("members")), "keep_warm": bool(m.get("keep_warm")), "discord_default": bool(m.get("discord_default")),
+                    "members": bool(m.get("members")), "keep_warm": bool(m.get("keep_warm")), "discord_default": bool(m.get("discord_default")), "discord_fallback": bool(m.get("discord_fallback")),
                     "idle_stop_min": (m.get("idle_stop_min") or IDLE_DEFAULT_MIN) if (m.get("members") and not m.get("keep_warm")) else None,
                     "lane": m.get("lane") or "bg", "train_ctx": m.get("train_ctx")})
     if members_only:
         keep = ("instance", "kind", "state", "running", "healthy", "size_gb", "quant", "ctx", "gen_tps", "load_s", "license", "alias", "fits_now",
-                "keep_warm", "discord_default", "idle_stop_min", "peak_rss_gb")
+                "keep_warm", "discord_default", "discord_fallback", "idle_stop_min", "peak_rss_gb")
         out = [{k: m[k] for k in keep} for m in out if m["members"] and m["kind"] == "llm"]
     return {"models": out, "mem_available_gb": round(avail, 1), "headroom_gb": HEADROOM_GB, "disk_free_gb": round(disk_free_gb(), 1),
             "hf_token": bool(hf_token()), "hf_token_path": HF_TOKEN_FILES[0], "pinned": list(PINNED)}
@@ -736,7 +736,7 @@ def do_delete(b, by):
     return {"status": "deleted", "name": name, "files": files}
 
 EDIT_FIELDS = {"peak_rss_gb": float, "memory_max_gb": int, "ctx": int, "verified": bool, "note": str, "role": str, "admin_only": bool,
-               "alias": str, "members": bool, "keep_warm": bool, "discord_default": bool, "idle_stop_min": float, "lane": str, "load_s": float, "chat_gen_tps": float, "chat_prompt_tps": float, "pp512_tps": float, "tg128_tps": float, "license": str}
+               "alias": str, "members": bool, "keep_warm": bool, "discord_default": bool, "discord_fallback": bool, "idle_stop_min": float, "lane": str, "load_s": float, "chat_gen_tps": float, "chat_prompt_tps": float, "pp512_tps": float, "tg128_tps": float, "license": str}
 def do_edit(b, by):
     """Change catalog metadata of a hub-pulled model (and keep env CTX / memory drop-in in step). Stopped models only for ctx/memory."""
     name = str(b.get("name") or ""); m = cat_map().get(name)
@@ -756,9 +756,12 @@ def do_edit(b, by):
     if upd.get("discord_default"):
         if m.get("kind") != "llm": raise ValueError("only a chat (llm) model can be the Discord default")
         upd["members"] = True; upd["keep_warm"] = True     # the Discord default is member-visible and never idle-stopped
+    if upd.get("discord_fallback"):
+        if m.get("kind") != "llm": raise ValueError("only a chat (llm) model can be the Discord fallback")
+        upd["members"] = True
     if upd.get("members") and "admin_only" not in upd: upd["admin_only"] = False
-    if upd.get("admin_only"): upd["members"] = False; upd["discord_default"] = False
-    if upd.get("members") is False: upd["discord_default"] = False
+    if upd.get("admin_only"): upd["members"] = False; upd["discord_default"] = False; upd["discord_fallback"] = False
+    if upd.get("members") is False: upd["discord_default"] = False; upd["discord_fallback"] = False
     if "alias" in upd and upd["alias"] and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,39}", upd["alias"]): raise ValueError("bad alias")
     if ("ctx" in upd or "memory_max_gb" in upd) and unit_states([name])[name] in ("active", "activating"): raise ValueError(f"stop {name} before changing ctx/memory")
     if "ctx" in upd and not (512 <= upd["ctx"] <= 131072): raise ValueError("ctx must be 512-131072")
@@ -776,6 +779,7 @@ def do_edit(b, by):
         for x in models:
             if x.get("instance") == name: x.update(upd)
             elif upd.get("discord_default") and x.get("discord_default"): x["discord_default"] = False   # only one Discord default
+            elif upd.get("discord_fallback") and x.get("discord_fallback"): x["discord_fallback"] = False   # only one Discord fallback
     catalog_write(mut)
     if "ctx" in upd or "memory_max_gb" in upd or "lane" in upd: subprocess.run([SYSTEMCTL, "daemon-reload"], timeout=60)
     log("edited", name, sorted(upd), "by", by)

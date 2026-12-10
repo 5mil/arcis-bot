@@ -47,6 +47,8 @@ def _cat():
             _CAT["members"] = {m["instance"]: m for m in ms if m.get("members") and not m.get("admin_only") and m.get("kind", "llm") == "llm"}
             d = [m["instance"] for m in ms if m.get("discord_default") and m["instance"] in _CAT["members"]]
             _CAT["discord"] = d[0] if d else None
+            f = [m["instance"] for m in ms if m.get("discord_fallback") and m["instance"] in _CAT["members"]]
+            _CAT["dfb"] = f[0] if f else None   # first fallback behind the Discord default (then the old route)
         except Exception:
             pass
         _CAT["t"] = time.time()
@@ -177,17 +179,32 @@ def discord_route(route, headers, opts, msgs):
     if not d or not DISCORD_KEY.match(key) or route.get("task") in DISCORD_SKIP_TASKS or route.get("model") == d: return route, None
     m = _cat()["members"].get(d); port = m.get("port") if m else None
     if not port: return route, None
-    if not _health(port):
-        threading.Thread(target=lambda: CLIENT.call("POST", "/ondemand", {"name": d, "wait": 5}, by="chatq-discord", timeout=20), daemon=True).start()
-        return dict(route, note=(route.get("note") or "") + f" [{d} is down; default route used]"), None
-    if _busy(port): return dict(route, note=(route.get("note") or "") + f" [{d} busy; default route used]"), None
     if not is_admin(headers, opts) and unsafe(last_user_text(msgs)): return route, REFUSAL
-    # latency guard: Dolphin 8B prefills ~24 tok/s on this CPU, so long prompts (memory facts, history) stay on the default route
+    # latency guard: the 8B models prefill ~24 tok/s on this CPU, so prompts above the cap stay on the default route
     cap = int(os.environ.get("CHATQ_DISCORD_MAX_PROMPT_TOK", "700") or 0)
     if cap and _est_tok(msgs) > cap: return dict(route, note=(route.get("note") or "") + f" [prompt > {cap} tok; default route kept for speed]"), None
-    old = route.get("model"); fb = [old] + [x for x in (route.get("fallbacks") or []) if x not in (old, d)]
-    touch(d)
-    return dict(route, model=d, think="off", tier="discord-dolphin", fallbacks=fb, note=f"discord default {d}; fallback {old}"), None
+    old = route.get("model")
+    # chain: default -> Discord fallback (e.g. Dolphin) -> old route (+ its fallbacks)
+    fbm = _cat().get("dfb"); fbp = (_cat()["members"].get(fbm) or {}).get("port") if fbm and fbm != d else None
+    fb_ok = bool(fbp) and _health(fbp)
+    note = ""
+    if _health(port) and not _busy(port): pick = d
+    else:
+        if not _health(port):
+            threading.Thread(target=lambda: CLIENT.call("POST", "/ondemand", {"name": d, "wait": 5}, by="chatq-discord", timeout=20), daemon=True).start()
+            note = f" [{d} is down;"
+        else: note = f" [{d} busy;"
+        if fb_ok and not _busy(fbp): pick = fbm; note += f" using {fbm}]"
+        else:
+            if fbm and fbp and not fb_ok:
+                threading.Thread(target=lambda: CLIENT.call("POST", "/ondemand", {"name": fbm, "wait": 5}, by="chatq-discord", timeout=20), daemon=True).start()
+            return dict(route, note=(route.get("note") or "") + note + " default route used]"), None
+    chain = [x for x in ([fbm] if (fb_ok and fbm and fbm != pick) else []) + [old] + list(route.get("fallbacks") or []) if x and x != pick]
+    fb = []
+    for x in chain:
+        if x not in fb: fb.append(x)
+    touch(pick)
+    return dict(route, model=pick, think="off", tier="discord-" + pick, fallbacks=fb, note=(route.get("note") or "") + note + f" discord default {pick}; fallback {fb[0] if fb else old}"), None
 
 def _set(key, model):
     with _LOCK:

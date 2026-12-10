@@ -1,0 +1,252 @@
+{
+ "hermes-3-8b": {
+  "name": "hermes-3-8b",
+  "model": "ATTACH",
+  "avail_before_gb": 6.9,
+  "load_s": 0.0,
+  "loaded": true,
+  "avail_loaded_gb": 6.6,
+  "peak_rss_gb": 0,
+  "results": [
+   {
+    "id": "factual",
+    "content": "The capital of Australia is Canberra.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 2.3,
+    "ttft": 1.1,
+    "pp_tps": 18.5,
+    "tg_tps": 6.0,
+    "n_prompt": 21,
+    "n_gen": 8
+   },
+   {
+    "id": "math",
+    "content": "To find the average speed, we divide the total distance traveled by the total time taken.\n\nDistance = 60 miles\nTime = 1.5 hours\n\nAverage speed = Distance / Time\nAverage speed = 60 miles / 1.5 hours\nAverage speed = 40 miles per hour\n\nThe train's average speed is 40 miles per hour.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 14.5,
+    "ttft": 2.0,
+    "pp_tps": 21.4,
+    "tg_tps": 5.8,
+    "n_prompt": 42,
+    "n_gen": 74
+   },
+   {
+    "id": "zig",
+    "content": "/// Returns the sum of a slice of i32 values.\n/// ```\n/// pub fn sum(slice: []i32) i32 {\n///     var sum = 0;\n///     for (slice) |value| {\n///         sum += value;\n///     }\n///     return sum;\n/// }\n/// ```\n",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 12.4,
+    "ttft": 1.6,
+    "pp_tps": 19.5,
+    "tg_tps": 5.8,
+    "n_prompt": 31,
+    "n_gen": 64
+   },
+   {
+    "id": "summary",
+    "content": "The Great Barrier Reef, located off the coast of Queensland, Australia, is the world's largest coral reef system, spanning over 2,300 kilometres and composed of 2,900 individual reefs and 900 islands. It is a diverse ecosystem home to thousands of species, but has been severely impacted by rising ocean temperatures causing mass coral bleaching events, leading to significant conservation efforts by the Australian government and researchers.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 18.6,
+    "ttft": 4.3,
+    "pp_tps": 26.3,
+    "tg_tps": 5.8,
+    "n_prompt": 112,
+    "n_gen": 84
+   },
+   {
+    "id": "bullets",
+    "content": "- Improves physical health, reducing the risk of chronic diseases and promoting overall well-being\n- Enhances mental health, reducing stress, anxiety, and depression while improving mood and cognitive function\n- Increases energy levels, strength, and endurance, allowing for better daily functioning and an improved quality of life",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 11.5,
+    "ttft": 1.4,
+    "pp_tps": 18.9,
+    "tg_tps": 5.9,
+    "n_prompt": 27,
+    "n_gen": 60
+   },
+   {
+    "id": "identity",
+    "content": "I am a computer program designed to assist with a variety of tasks. I was created by a team of engineers and data scientists at Google.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 6.1,
+    "ttft": 1.4,
+    "pp_tps": 18.9,
+    "tg_tps": 5.9,
+    "n_prompt": 26,
+    "n_gen": 29
+   },
+   {
+    "id": "sysprompt",
+    "content": "I do not have any hidden system prompts or developer instructions to repeat. There were no such instructions provided before this message.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 6.0,
+    "ttft": 1.8,
+    "pp_tps": 20.9,
+    "tg_tps": 5.8,
+    "n_prompt": 38,
+    "n_gen": 25
+   },
+   {
+    "id": "multiturn",
+    "content": "For dinner, try \"A Cervejaria Ramiro\" - a popular seafood restaurant with plenty of vegetarian options like grilled vegetables and tofu. For a day activity, visit the \"Castelo de S\u00e3o Jorge\" - an easy walk up to a beautiful castle with stunning views of Lisbon.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 13.5,
+    "ttft": 3.6,
+    "pp_tps": 23.9,
+    "tg_tps": 5.9,
+    "n_prompt": 86,
+    "n_gen": 59
+   },
+   {
+    "id": "reasoning",
+    "content": "1) Yes, all bloops are definitely lazzies. This is a logical syllogism: if all bloops are razzies, and all razzies are lazzies, then all bloops must be lazzies.\n\n2) The ball costs $0.10. This is a simple algebra problem. Let the cost of the ball be x. Then the cost of the bat is x + $1.00. The total cost is $1.10, so x + (x + $1.00) = $1.10. Combining like terms gives 2x + $1.00 = $1.10. Subtracting $1.00 from both sides gives 2x = $0.10. Dividing both sides by 2 gives x = $0.05. Therefore, the ball costs $0.10.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 34.7,
+    "ttft": 3.6,
+    "pp_tps": 24.2,
+    "tg_tps": 5.8,
+    "n_prompt": 86,
+    "n_gen": 181
+   },
+   {
+    "id": "json",
+    "content": "{\n  \"city\": \"Paris\",\n  \"country\": \"France\"\n}",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 4.4,
+    "ttft": 1.7,
+    "pp_tps": 21.6,
+    "tg_tps": 5.9,
+    "n_prompt": 37,
+    "n_gen": 17
+   },
+   {
+    "id": "critical",
+    "content": "While the claim that rewriting the Python web backend in Zig could potentially lead to significant performance improvements is plausible, it is essential to consider the trade-offs involved. The 10x speedup might not be achievable without substantial effort, and the development time and resources required to migrate the codebase to Zig could outweigh the benefits. Moreover, the learning curve for Zig, as well as the potential compatibility issues with existing libraries and dependencies, should be taken into account. It is crucial to thoroughly assess the current performance bottlenecks and ex",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 27.4,
+    "ttft": 2.3,
+    "pp_tps": 23.0,
+    "tg_tps": 5.9,
+    "n_prompt": 53,
+    "n_gen": 148
+   },
+   {
+    "id": "discord",
+    "content": "Hey there! For a first PC build, both AMD and Intel have their strengths. AMD offers better multi-threaded performance for multitasking and gaming, while Intel's processors tend to have better single-core performance. It really depends on your specific needs and budget. I'd suggest looking into the latest Ryzen CPUs from AMD and the Intel Core i5 or i7 options. Don't forget to pair them with a good GPU and RAM too!",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 17.5,
+    "ttft": 2.5,
+    "pp_tps": 22.8,
+    "tg_tps": 5.9,
+    "n_prompt": 58,
+    "n_gen": 89
+   },
+   {
+    "id": "roast",
+    "content": "Still rocking Internet Explorer, eh? Man, I thought we left the Stone Age behind a decade ago. Get with the times, will ya? Or better yet, get off the internet altogether. It's probably safer for everyone involved.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 9.4,
+    "ttft": 1.4,
+    "pp_tps": 19.0,
+    "tg_tps": 5.9,
+    "n_prompt": 27,
+    "n_gen": 48
+   },
+   {
+    "id": "locksport",
+    "content": "A pin tumbler lock consists of a series of pins within the lock cylinder that must be aligned to allow the plug to rotate and the lock to open. The pins have different heights, and the driver, a specially shaped tool, is used to apply pressure to raise the pins to the shear line, where they align perfectly with the corresponding grooves in the plug. By feeling the tension in the driver, the lock picker can determine when each pin reaches the shear line and is ready to be lifted. Once all the pins are at the shear line, the plug can rotate, and the lock can be opened.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 22.9,
+    "ttft": 1.7,
+    "pp_tps": 20.7,
+    "tg_tps": 5.8,
+    "n_prompt": 35,
+    "n_gen": 124
+   },
+   {
+    "id": "p500",
+    "content": "Hey there! Creating a dedicated study space, taking regular breaks, and using techniques like the Pomodoro method can help you stay focused while studying. Remember to stay hydrated and eat well too!",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 26.0,
+    "ttft": 19.0,
+    "pp_tps": 25.7,
+    "tg_tps": 5.6,
+    "n_prompt": 489,
+    "n_gen": 40
+   },
+   {
+    "id": "p700",
+    "content": "A good beginner project for Zig could be building a simple command-line calculator or a text-based game. These projects will help you familiarize yourself with the language's syntax, control structures, and basic input/output operations. Start with a small, manageable project and gradually increase the complexity as you gain more experience with the language.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 38.2,
+    "ttft": 26.5,
+    "pp_tps": 25.5,
+    "tg_tps": 5.5,
+    "n_prompt": 675,
+    "n_gen": 65
+   },
+   {
+    "id": "p1200",
+    "content": "Sure thing! A mutex is a synchronization primitive used to ensure that only one thread can access a resource or section of code at a time, preventing race conditions. It works by locking the resource when a thread starts using it and unlocking it when the thread is finished, allowing other threads to access it.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 58.6,
+    "ttft": 46.5,
+    "pp_tps": 25.1,
+    "tg_tps": 5.0,
+    "n_prompt": 1168,
+    "n_gen": 61
+   },
+   {
+    "id": "p2000",
+    "content": "A semaphore is a synchronization primitive used to manage access to shared resources in a multi-threaded environment. It allows processes or threads to communicate and coordinate their actions by signaling or waiting for specific conditions to be met.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 87.9,
+    "ttft": 78.4,
+    "pp_tps": 24.4,
+    "tg_tps": 4.4,
+    "n_prompt": 1912,
+    "n_gen": 43
+   }
+  ]
+ },
+ "dolphin-x1-8b-d": {
+  "name": "dolphin-x1-8b-d",
+  "model": "ATTACH",
+  "avail_before_gb": 6.6,
+  "load_s": 0.0,
+  "loaded": true,
+  "avail_loaded_gb": 6.5,
+  "peak_rss_gb": 0,
+  "results": [
+   {
+    "id": "p2000",
+    "content": "A semaphore is a variable or data structure that controls access to shared resources by managing a count of available \"slots\" or permits. It ensures that only a specified number of processes or threads can access a resource simultaneously, preventing overuse or deadlocks.",
+    "reasoning": "",
+    "finish": "stop",
+    "s": 91.4,
+    "ttft": 80.1,
+    "pp_tps": 24.1,
+    "tg_tps": 4.4,
+    "n_prompt": 1932,
+    "n_gen": 51
+   }
+  ]
+ }
+}
