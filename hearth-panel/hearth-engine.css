@@ -1,0 +1,6 @@
+/* Hearth engine panel (read-only) */
+.he-cards{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0}
+.he-card{border:1px solid var(--line,#30363d);border-radius:8px;padding:8px 12px;min-width:110px}
+.he-card b{display:block;font-size:1.3em}
+.he-table td,.he-table th{padding:2px 8px;text-align:left;vertical-align:top}
+
