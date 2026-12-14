@@ -5,19 +5,19 @@ queue; a request that cannot get a slot in time (or finds the queue full) gets U
 fallback chain in chat() answers with the next model (qwen3-4b-instruct is the floor) instead of piling up. The slot is
 held until the upstream response is closed (streams included), with a hard cap of CHATQ_HOLD_MAX_S.
 
-Env: CHATQ_LIMIT=0 off | CHATQ_MAX_INFLIGHT (6) | CHATQ_PER_MODEL (2; llama-server runs -np 1) | CHATQ_QUEUE_MAX (16)
-     CHATQ_QUEUE_WAIT_S (20, models other than the small one) | CHATQ_QUEUE_WAIT_SMALL_S (60) | CHATQ_HOLD_MAX_S (900)
+Env: CHATQ_LIMIT=0 off | CHATQ_MAX_INFLIGHT (8) | CHATQ_PER_MODEL (2; llama-server runs -np 1) | CHATQ_QUEUE_MAX (24)
+     CHATQ_QUEUE_WAIT_S (45, models other than the small one) | CHATQ_QUEUE_WAIT_SMALL_S (180) | CHATQ_HOLD_MAX_S (900)
 GET /queue on chatq returns stats().
 """
 import collections, os, threading, time
 
 E = os.environ.get
 ON = E("CHATQ_LIMIT", "1") != "0"
-GLOBAL = max(1, int(E("CHATQ_MAX_INFLIGHT", "6")))
+GLOBAL = max(1, int(E("CHATQ_MAX_INFLIGHT", "8")))
 PER = max(1, int(E("CHATQ_PER_MODEL", "2")))
-QMAX = max(0, int(E("CHATQ_QUEUE_MAX", "16")))
-WAIT = float(E("CHATQ_QUEUE_WAIT_S", "20"))
-WAIT_SMALL = float(E("CHATQ_QUEUE_WAIT_SMALL_S", "60"))
+QMAX = max(0, int(E("CHATQ_QUEUE_MAX", "24")))
+WAIT = float(E("CHATQ_QUEUE_WAIT_S", "45"))
+WAIT_SMALL = float(E("CHATQ_QUEUE_WAIT_SMALL_S", "180"))
 HOLD = float(E("CHATQ_HOLD_MAX_S", "900"))
 
 _cv = threading.Condition()
@@ -103,7 +103,7 @@ def wrap(open_chat, Upstream, small):
         except Upstream as e:
             slot.release()
             b = getattr(_tl, "busy", None)
-            if e.code == 502 and b and time.monotonic() - b[0] < 10: raise b[1]   # fallback model not running -> report busy, not 502
+            if e.code == 502 and b and time.monotonic() - b[0] < 120: raise b[1]   # fallback model not running -> report busy, not 502
             raise
         except BaseException:
             slot.release(); raise

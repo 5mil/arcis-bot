@@ -12,7 +12,9 @@ Exclusion: while an "exclusive" model (gpt-oss-20b) is active/activating, keep_w
 never idle-unloaded and never pressure-unloaded. The gate fails open on internal errors (exit 0) and logs why.
 
 Config (optional): /etc/arcis-modelhub-budget.json overrides DEFAULTS. Live state: /var/lib/arcis-modelhub/budget.json.
-CLI: modelhub_budget.py gate <instance>   |   modelhub_budget.py status
+CLI: modelhub_budget.py gate <instance> | yield <instance> | check <instance> | status
+step 2: the gate only ever refuses keep-warm models (Dolphin, Hermes); coven-family starts are always allowed and yield_for() stops the
+keep-warm models instead (ExecStartPre=+).
 """
 import json, os, subprocess, sys, time, urllib.request
 
@@ -270,6 +272,11 @@ def gate(inst):
         c = conf(); cat = catalog()
         if protected(inst, cat): return 0
         units = running_units(); units.pop(inst, None)
+        if not (cat.get(inst) or {}).get("keep_warm"):
+            # step 2: every start that is not a keep-warm model (coven wake/swap, research worker, coven-improve, janitor all use
+            # plain systemctl and cannot be told apart here) is NEVER refused; the ExecStartPre "yield" step makes room instead.
+            print(f"budget-gate: allow {inst} (not a keep-warm model; coven-family starts are never blocked)", file=sys.stderr)
+            return 0
         ex = exclusive_blocker(inst, units, cat)
         if ex:
             print(f"budget-gate: not starting {inst}: {ex} is running (exclusive)", file=sys.stderr)
@@ -285,7 +292,38 @@ def gate(inst):
         print(f"budget-gate: internal error ({e.__class__.__name__}: {e}); allowing {inst}", file=sys.stderr)
         return 0
 
+def _busy_now(inst, cat):
+    m = cat.get(inst) or {}; port = WAKE_BACKEND.get(inst, m.get("port"))
+    mt = _metrics(port) if port else None
+    return bool(mt and mt[1] > 0)
+
+def yield_for(inst, dry=False):
+    """systemd ExecStartPre=+ (root) for llama@<inst>: coven's swap has priority. Stop the keep-warm models (Dolphin, Hermes) that
+    are in the way: all of them when <inst> is an exclusive model (gpt-oss-20b), otherwise just enough to fit the budget.
+    Waits up to 20 s for an 8B that is mid-answer, then stops it anyway. Never fails the start (always exit 0)."""
+    try:
+        c = conf(); cat = catalog()
+        if protected(inst, cat) or (cat.get(inst) or {}).get("keep_warm"): return 0
+        units = running_units(); units.pop(inst, None)
+        cand = [i for i in units if (cat.get(i) or {}).get("keep_warm") and not protected(i, cat)]
+        if not cand: return 0
+        if inst in (c.get("exclusive") or {}): victims = sorted(cand)
+        else:
+            over = check(inst)["over_gb"]; victims = []
+            for i in sorted(cand, key=lambda i: -unit_rss_gb(i)):
+                if over <= 0: break
+                victims.append(i); over -= unit_rss_gb(i)
+        t0 = time.time()
+        for i in victims:
+            while not dry and _busy_now(i, cat) and time.time() - t0 < 20: time.sleep(1)
+            print(f"budget-yield: {'would stop' if dry else 'stopping'} {i} so {inst} can start (coven swap has priority)", file=sys.stderr)
+            if not dry: subprocess.run([SYSTEMCTL, "stop", f"llama@{i}.service"], capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        print(f"budget-yield: internal error ({e.__class__.__name__}: {e}); not yielding for {inst}", file=sys.stderr)
+    return 0
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "yield": sys.exit(yield_for(sys.argv[2], dry=bool(E("BUDGET_DRYRUN"))))
     if len(sys.argv) >= 3 and sys.argv[1] == "gate": sys.exit(gate(sys.argv[2]))
     if len(sys.argv) >= 2 and sys.argv[1] == "status":
         tot, det = committed(); print(json.dumps({"committed_gb": round(tot, 2), "budget_gb": conf()["budget_gb"], "mem_available_gb": round(mem_available_gb(), 2), "units": det}, indent=1)); sys.exit(0)
